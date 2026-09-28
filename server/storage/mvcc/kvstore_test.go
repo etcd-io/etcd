@@ -1113,15 +1113,6 @@ func (i *fakeIndex) Keep(rev int64) map[Revision]struct{} {
 	return <-i.indexCompactRespc
 }
 
-func (i *fakeIndex) Insert(ki *keyIndex) {
-	i.Recorder.Record(testutil.Action{Name: "insert", Params: []any{ki}})
-}
-
-func (i *fakeIndex) KeyIndex(ki *keyIndex) *keyIndex {
-	i.Recorder.Record(testutil.Action{Name: "keyIndex", Params: []any{ki}})
-	return nil
-}
-
 func createBytesSlice(bytesN, sliceN int) [][]byte {
 	var rs [][]byte
 	for len(rs) != sliceN {
