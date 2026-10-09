@@ -107,7 +107,7 @@ verify: verify-bom verify-lint verify-dep verify-shellcheck verify-mod-tidy \
 
 .PHONY: fix
 fix: fix-mod-tidy fix-dep fix-bom fix-lint fix-yamllint sync-toolchain-directive \
-	update-go-workspace fix-shell-ws
+	update-go-workspace fix-shell-ws fix-otel-semconv
 
 .PHONY: verify-bom
 verify-bom:
@@ -172,6 +172,10 @@ verify-markdown-marker:
 .PHONY: fix-yamllint
 fix-yamllint:
 	./scripts/fix/yamllint.sh
+
+.PHONY: fix-otel-semconv
+fix-otel-semconv:
+	./scripts/fix/otel-semconv-version.sh
 
 .PHONY: run-govulncheck
 run-govulncheck:
