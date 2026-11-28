@@ -749,6 +749,33 @@ func TestGenerationIsEmpty(t *testing.T) {
 	}
 }
 
+func TestGenerationFindRev(t *testing.T) {
+	long := make([]Revision, 64)
+	for i := range long {
+		long[i] = Revision{Main: int64(i*2 + 1), Sub: int64(i % 3)}
+	}
+	cases := [][]Revision{
+		nil,
+		{{Main: 1}},
+		{{Main: 2}, {Main: 2, Sub: 1}, {Main: 4}, {Main: 6}},
+		{{Main: 1}, {Main: 2}, {Main: 3}, {Main: 4}, {Main: 5}},
+		long,
+	}
+	for _, revs := range cases {
+		g := &generation{revs: revs}
+		limit := int64(8)
+		if len(revs) > 0 && revs[len(revs)-1].Main > limit {
+			limit = revs[len(revs)-1].Main + 1
+		}
+		for at := int64(0); at <= limit; at++ {
+			want := g.walk(func(rev Revision) bool { return rev.Main > at })
+			if got := g.findRev(at); got != want {
+				t.Fatalf("revs=%d at=%d: findRev=%d walk=%d", len(revs), at, got, want)
+			}
+		}
+	}
+}
+
 func TestGenerationWalk(t *testing.T) {
 	g := &generation{
 		ver:     3,

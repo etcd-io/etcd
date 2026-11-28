@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"sort"
 
 	"go.uber.org/zap"
 )
@@ -158,7 +159,14 @@ func (ki *keyIndex) get(lg *zap.Logger, atRev int64) (modified, created Revision
 		return Revision{}, Revision{}, 0, ErrRevisionNotFound
 	}
 
-	n := g.walk(func(rev Revision) bool { return rev.Main > atRev })
+	n := len(g.revs) - 1
+	if g.revs[n].Main > atRev {
+		if n == 0 || g.revs[n-1].Main <= atRev {
+			n--
+		} else {
+			n = g.findRev(atRev)
+		}
+	}
 	if n != -1 {
 		return g.revs[n], g.created, g.ver - int64(len(g.revs)-n-1), nil
 	}
@@ -256,16 +264,6 @@ func (ki *keyIndex) keep(atRev int64, available map[Revision]struct{}) {
 }
 
 func (ki *keyIndex) doCompact(atRev int64, available map[Revision]struct{}) (genIdx int, revIndex int) {
-	// walk until reaching the first revision smaller or equal to "atRev",
-	// and add the revision to the available map
-	f := func(rev Revision) bool {
-		if rev.Main <= atRev {
-			available[rev] = struct{}{}
-			return false
-		}
-		return true
-	}
-
 	genIdx, g := 0, &ki.generations[0]
 	// find first generation includes atRev or created after atRev
 	for genIdx < len(ki.generations)-1 {
@@ -276,7 +274,10 @@ func (ki *keyIndex) doCompact(atRev int64, available map[Revision]struct{}) (gen
 		g = &ki.generations[genIdx]
 	}
 
-	revIndex = g.walk(f)
+	revIndex = g.findRev(atRev)
+	if revIndex >= 0 {
+		available[g.revs[revIndex]] = struct{}{}
+	}
 
 	return genIdx, revIndex
 }
@@ -331,6 +332,40 @@ type generation struct {
 }
 
 func (g *generation) isEmpty() bool { return g == nil || len(g.revs) == 0 }
+
+// findRev returns the index of the newest revision whose main revision is at most atRev.
+// Revisions are ordered by ascending main revision. It returns -1 when every revision is newer than atRev.
+func (g *generation) findRev(atRev int64) int {
+	revs := g.revs
+	n := len(revs)
+	if n == 0 {
+		return -1
+	}
+	hi := n - 1
+	if revs[hi].Main <= atRev {
+		return hi
+	}
+	if hi == 0 || revs[hi-1].Main <= atRev {
+		return hi - 1
+	}
+	bound := 2
+	for hi-bound >= 0 && revs[hi-bound].Main > atRev {
+		if bound > n {
+			break
+		}
+		bound *= 2
+	}
+	lo := hi - bound
+	if lo < -1 {
+		lo = -1
+	}
+	first := lo + 1
+	span := hi - first
+	if span > 0 {
+		first += sort.Search(span, func(i int) bool { return revs[first+i].Main > atRev })
+	}
+	return first - 1
+}
 
 // walk walks through the revisions in the generation in descending order.
 // It passes the revision to the given function.
