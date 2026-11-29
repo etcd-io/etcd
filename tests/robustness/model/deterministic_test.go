@@ -594,4 +594,40 @@ var commonTestScenarios = []modelTestCase{
 			{req: defragmentRequest(), resp: defragmentResponse()},
 		},
 	},
+	{
+		name: "Single-key KeysOnly range clears value",
+		operations: []testOperation{
+			{req: putRequest("key", "1"), resp: putResponse(2)},
+			{req: staleRangeRequest("key", "", 0, 0, true), resp: getResponse("key", "1", 2, 2), expectFailure: true},
+			{req: staleRangeRequest("key", "", 0, 0, true), resp: getResponse("key", "", 2, 2)},
+		},
+	},
+	{
+		name: "Negative range revision reads at latest revision even after compact 0",
+		operations: []testOperation{
+			{req: putRequest("key", "1"), resp: putResponse(2)},
+			{req: compactRequest(0), resp: compactResponse()},
+			{req: staleRangeRequest("key", "", 0, -1, false), resp: getResponse("key", "1", 2, 2)},
+		},
+	},
+	{
+		name: "Open-ended range with null byte end returns all keys from start",
+		operations: []testOperation{
+			{req: putRequest("a", "1"), resp: putResponse(2)},
+			{req: putRequest("b", "2"), resp: putResponse(3)},
+			{req: staleRangeRequest("a", "\x00", 0, 0, false), resp: rangeResponse([]*mvccpb.KeyValue{
+				{Key: []byte("a"), Value: []byte("1"), ModRevision: 2, Version: 1},
+				{Key: []byte("b"), Value: []byte("2"), ModRevision: 3, Version: 1},
+			}, 2, 3)},
+		},
+	},
+	{
+		name: "Duplicate lease grant does not require duplicate revoke",
+		operations: []testOperation{
+			{req: leaseGrantRequest(1), resp: leaseGrantResponse(1)},
+			{req: leaseGrantRequest(1), resp: leaseGrantResponse(1)},
+			{req: leaseRevokeRequest(1), resp: leaseRevokeResponse(1)},
+			{req: putWithLeaseRequest("key", "1", 1), resp: putResponse(2), expectFailure: true},
+		},
+	},
 }
