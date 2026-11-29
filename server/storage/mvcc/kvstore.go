@@ -293,6 +293,12 @@ func (s *store) Compact(trace *traceutil.Trace, rev int64) (<-chan struct{}, err
 	return s.compact(trace, rev, prevCompactRev, prevCompactionCompleted), nil
 }
 
+func (s *store) CurrentRev() int64 {
+	s.revMu.RLock()
+	defer s.revMu.RUnlock()
+	return s.currentRev
+}
+
 func (s *store) Commit() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -302,7 +308,10 @@ func (s *store) Commit() {
 func (s *store) Restore(b backend.Backend) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.restoreLocked(b)
+}
 
+func (s *store) restoreLocked(b backend.Backend) error {
 	close(s.stopc)
 	s.fifoSched.Stop()
 
