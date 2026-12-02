@@ -90,6 +90,9 @@ func testLeaseRevokeIssue(t *testing.T, clusterSize int, connectToOneFollower bo
 	require.NoError(t, err)
 	defer clientForKeepAlive.Close()
 
+	t.Log("Connecting clientForKeepAlive to all its endpoints")
+	connectAllEndpoints(ctx, t, clientForKeepAlive)
+
 	resp, err := client.Status(ctx, epsForNormalOperations[0])
 	require.NoError(t, err)
 	oldLeaderID := resp.Leader
@@ -221,4 +224,18 @@ func TestLeaseRevokeDuringRenew(t *testing.T) {
 	<-doneC
 
 	require.ErrorIs(t, rpctypes.ErrLeaseNotFound, renewError)
+}
+
+func connectAllEndpoints(ctx context.Context, t *testing.T, cli *clientv3.Client) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	members := make(map[uint64]struct{})
+	for len(members) < len(cli.Endpoints()) {
+		resp, err := cli.Get(ctx, "foo", clientv3.WithSerializable())
+		require.NoError(t, err)
+		members[resp.Header.MemberId] = struct{}{}
+	}
 }
