@@ -124,6 +124,11 @@ type Server interface {
 	// UnpauseRx removes "receiving" pause operation.
 	UnpauseRx()
 
+	// PauseClose delays closing proxied connections after one side closes.
+	PauseClose()
+	// UnpauseClose resumes closing proxied connections.
+	UnpauseClose()
+
 	// ResetListener closes and restarts listener.
 	ResetListener() error
 }
@@ -181,6 +186,9 @@ type server struct {
 	pauseRxMu sync.Mutex
 	pauseRxc  chan struct{}
 
+	pauseCloseMu sync.Mutex
+	pauseClosec  chan struct{}
+
 	latencyTxMu sync.RWMutex
 	latencyTx   time.Duration
 
@@ -210,6 +218,7 @@ func NewServer(cfg ServerConfig) Server {
 		pauseAcceptc: make(chan struct{}),
 		pauseTxc:     make(chan struct{}),
 		pauseRxc:     make(chan struct{}),
+		pauseClosec:  make(chan struct{}),
 	}
 
 	_, fromPort, err := net.SplitHostPort(cfg.From.Host)
@@ -235,6 +244,7 @@ func NewServer(cfg ServerConfig) Server {
 	close(s.pauseAcceptc)
 	close(s.pauseTxc)
 	close(s.pauseRxc)
+	close(s.pauseClosec)
 
 	if strings.HasPrefix(s.from.Scheme, "http") {
 		s.from.Scheme = "tcp"
@@ -394,6 +404,7 @@ func (s *server) listenAndServe() {
 			defer s.closeWg.Done()
 			// read incoming bytes from listener, dispatch to outgoing connection
 			s.transmit(out, in)
+			s.waitForClose()
 			out.Close()
 			in.Close()
 		}()
@@ -401,6 +412,7 @@ func (s *server) listenAndServe() {
 			defer s.closeWg.Done()
 			// read response from outgoing connection, write back to listener
 			s.receive(in, out)
+			s.waitForClose()
 			in.Close()
 			out.Close()
 		}()
@@ -956,6 +968,51 @@ func (s *server) UnpauseRx() {
 		"unpaused rx",
 		zap.String("from", s.To()),
 		zap.String("to", s.From()),
+	)
+}
+
+func (s *server) waitForClose() {
+	s.pauseCloseMu.Lock()
+	pausec := s.pauseClosec
+	s.pauseCloseMu.Unlock()
+	select {
+	case <-pausec:
+	case <-s.donec:
+	}
+}
+
+func (s *server) PauseClose() {
+	s.pauseCloseMu.Lock()
+	select {
+	case <-s.pauseClosec: // currently unpaused
+		s.pauseClosec = make(chan struct{})
+	default: // already paused
+	}
+	s.pauseCloseMu.Unlock()
+
+	s.lg.Info(
+		"paused close",
+		zap.String("from", s.From()),
+		zap.String("to", s.To()),
+	)
+}
+
+func (s *server) UnpauseClose() {
+	s.pauseCloseMu.Lock()
+	select {
+	case <-s.pauseClosec: // already unpaused
+	case <-s.donec:
+		s.pauseCloseMu.Unlock()
+		return
+	default:
+		close(s.pauseClosec)
+	}
+	s.pauseCloseMu.Unlock()
+
+	s.lg.Info(
+		"unpaused close",
+		zap.String("from", s.From()),
+		zap.String("to", s.To()),
 	)
 }
 
