@@ -15,6 +15,7 @@
 package snapshot
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -69,4 +70,28 @@ func TestRenameAndSyncDirRenameError(t *testing.T) {
 func TestFsyncDir(t *testing.T) {
 	require.NoError(t, fsyncDir(t.TempDir()))
 	require.Error(t, fsyncDir(filepath.Join(t.TempDir(), "missing")))
+}
+
+// TestRenameAndSyncDirSyncError verifies a failed directory sync is
+// reported instead of swallowed, so a rename that was never made durable
+// is not reported as saved.
+func TestRenameAndSyncDirSyncError(t *testing.T) {
+	dir := t.TempDir()
+	partpath := filepath.Join(dir, "snapshot.db.part")
+	dbPath := filepath.Join(dir, "snapshot.db")
+	require.NoError(t, os.WriteFile(partpath, []byte("data"), 0o600))
+
+	orig := syncDir
+	defer func() { syncDir = orig }()
+	syncErr := errors.New("sync failed")
+	syncDir = func(string) error { return syncErr }
+
+	err := renameAndSyncDir(partpath, dbPath)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, syncErr)
+	assert.Contains(t, err.Error(), "could not fsync snapshot directory")
+	// The rename itself already happened; only its durability is unconfirmed.
+	if _, statErr := os.Stat(dbPath); statErr != nil {
+		t.Errorf("expected %q to exist after rename, got: %v", dbPath, statErr)
+	}
 }
