@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/dustin/go-humanize"
@@ -115,9 +116,39 @@ func SaveWithVersion(ctx context.Context, lg *zap.Logger, cfg clientv3.Config, d
 		zap.String("etcd-version", resp.Version),
 	)
 
-	if err = os.Rename(partpath, dbPath); err != nil {
-		return resp.Version, fmt.Errorf("could not rename %s to %s (%w)", partpath, dbPath, err)
+	if err = renameAndSyncDir(partpath, dbPath); err != nil {
+		return resp.Version, err
 	}
 	lg.Info("saved", zap.String("path", dbPath))
 	return resp.Version, nil
+}
+
+// renameAndSyncDir renames partpath to dbPath and syncs the parent directory
+// so the rename survives a crash. Syncing the file alone does not persist
+// the directory entry that names it.
+func renameAndSyncDir(partpath, dbPath string) error {
+	if err := os.Rename(partpath, dbPath); err != nil {
+		return fmt.Errorf("could not rename %s to %s (%w)", partpath, dbPath, err)
+	}
+	// The rename is durable only once the directory is synced. Until then a
+	// crash can bring back the pre-rename file at dbPath, or no file at all.
+	if err := syncDir(filepath.Dir(dbPath)); err != nil {
+		return fmt.Errorf("could not fsync snapshot directory: %w", err)
+	}
+	return nil
+}
+
+// syncDir syncs a directory. It is a variable so tests can observe when the
+// directory is synced relative to the rename.
+var syncDir = fsyncDir
+
+// fsyncDir syncs dir so that a rename into it is durable. On Linux, syncing a
+// file alone does not necessarily persist the directory entry that names it.
+func fsyncDir(dir string) error {
+	d, err := fileutil.OpenDir(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return fileutil.Fsync(d)
 }
