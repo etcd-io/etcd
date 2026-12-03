@@ -15,6 +15,8 @@ The [Prow jobs][cluster-jobs] provision a Kubernetes cluster and run the [etcd s
 The scenario installs etcd-operator, creates an etcd cluster, loads initial data, and starts writer pods.
 The [cluster specification][etcd-cluster-template] selects the etcd version, member count, storage, and server configuration.
 
+To run this scenario locally with kind, follow the [local-run instructions][local-run] in [perf-tests PR #4636][local-run-pr].
+
 ```text
 Prow job                            Test cluster
   ClusterLoader2 -----------------> Kubernetes API
@@ -68,6 +70,8 @@ The [measurement definitions][measurements] contain the queries.
 [etcd-put-client]: https://github.com/kubernetes/perf-tests/blob/master/util-images/request-benchmark/mode_etcd_put.go
 [writer-template]: https://github.com/kubernetes/perf-tests/blob/master/clusterloader2/testing/etcd/modules/writer/deployment.yaml
 [scenario]: https://github.com/kubernetes/perf-tests/blob/master/clusterloader2/testing/etcd/config.yaml
+[local-run]: https://github.com/chaochn47/perf-tests/blob/5f2a72a83a146e23c105548703f519f79bc77351/clusterloader2/testing/etcd/README.md
+[local-run-pr]: https://github.com/kubernetes/perf-tests/pull/4636
 [cl2-etcd-integration]: https://github.com/kubernetes/perf-tests/pull/4356
 [etcd-cluster-template]: https://github.com/kubernetes/perf-tests/blob/master/clusterloader2/testing/etcd/modules/cluster/cluster.yaml
 [measurements]: https://github.com/kubernetes/perf-tests/blob/master/clusterloader2/testing/etcd/modules/measurements.yaml
