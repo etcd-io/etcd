@@ -70,7 +70,7 @@ The [measurement definitions][measurements] contain the queries.
 [etcd-put-client]: https://github.com/kubernetes/perf-tests/blob/master/util-images/request-benchmark/mode_etcd_put.go
 [writer-template]: https://github.com/kubernetes/perf-tests/blob/master/clusterloader2/testing/etcd/modules/writer/deployment.yaml
 [scenario]: https://github.com/kubernetes/perf-tests/blob/master/clusterloader2/testing/etcd/config.yaml
-[local-run]: https://github.com/chaochn47/perf-tests/blob/5f2a72a83a146e23c105548703f519f79bc77351/clusterloader2/testing/etcd/README.md
+[local-run]: https://github.com/chaochn47/perf-tests/blob/18b7cb25634a8fb804e09e580cabbfe20a2bd22c/clusterloader2/testing/etcd/README.md
 [local-run-pr]: https://github.com/kubernetes/perf-tests/pull/4636
 [cl2-etcd-integration]: https://github.com/kubernetes/perf-tests/pull/4356
 [etcd-cluster-template]: https://github.com/kubernetes/perf-tests/blob/master/clusterloader2/testing/etcd/modules/cluster/cluster.yaml
