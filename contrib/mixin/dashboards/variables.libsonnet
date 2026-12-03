@@ -18,4 +18,9 @@ function(config) {
       'etcd_server_has_leader{%s}' % [config.etcd_selector]
     ),
 
+  interval:
+    var.interval.new('interval', config.intervalOptions)
+    + var.interval.withAutoOption(config.intervalAutoCount, config.minimumTimeInterval)
+    + var.interval.generalOptions.withLabel('interval'),
+
 }
