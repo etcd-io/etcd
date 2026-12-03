@@ -35,7 +35,9 @@ import (
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	"go.etcd.io/etcd/client/pkg/v3/types"
+	"go.etcd.io/etcd/pkg/v3/traceutil"
 	"go.etcd.io/etcd/server/v3/lease"
+	"go.etcd.io/etcd/server/v3/storage/backend"
 	betesting "go.etcd.io/etcd/server/v3/storage/backend/testing"
 	"go.etcd.io/etcd/server/v3/storage/mvcc"
 )
@@ -245,6 +247,63 @@ func TestPeriodicCheck(t *testing.T) {
 			assert.Equal(t, tc.expectActions, tc.hasher.actions)
 		})
 	}
+}
+
+// TestPeriodicCheckAfterCompactZero ensures that the periodic check does not
+// raise a corrupt alarm when a follower restarts after Compact(0).
+func TestPeriodicCheckAfterCompactZero(t *testing.T) {
+	newStore := func(be backend.Backend) mvcc.KV {
+		return mvcc.NewStore(zaptest.NewLogger(t), be, &lease.FakeLessor{}, mvcc.StoreConfig{})
+	}
+	compactZero := func(be backend.Backend) mvcc.KV {
+		kv := newStore(be)
+		for _, k := range []string{"a", "b", "c"} {
+			kv.Put([]byte(k), []byte("v"), lease.NoLease)
+		}
+		done, err := kv.Compact(traceutil.TODO(), 0)
+		require.NoError(t, err)
+		<-done
+		return kv
+	}
+
+	leaderBe, _ := betesting.NewDefaultTmpBackend(t)
+	defer betesting.Close(t, leaderBe)
+	leader := compactZero(leaderBe)
+	defer leader.Close()
+
+	followerBe, _ := betesting.NewDefaultTmpBackend(t)
+	defer betesting.Close(t, followerBe)
+	require.NoError(t, compactZero(followerBe).Close())
+	follower := newStore(followerBe)
+	defer follower.Close()
+
+	hash, rev, err := follower.HashStorage().HashByRev(0)
+	require.NoError(t, err)
+	hasher := &storeHasher{
+		store: leader.HashStorage(),
+		fakeHasher: fakeHasher{peerHashes: []*peerHashKVResp{{
+			peerInfo: peerInfo{id: 42},
+			resp: &pb.HashKVResponse{
+				Header:          &pb.ResponseHeader{MemberId: 42, Revision: rev},
+				Hash:            hash.Hash,
+				CompactRevision: hash.CompactRevision,
+				HashRevision:    hash.Revision,
+			},
+		}}},
+	}
+	monitor := corruptionChecker{lg: zaptest.NewLogger(t), hasher: hasher}
+	require.NoError(t, monitor.PeriodicCheck())
+	assert.Falsef(t, hasher.alarmTriggered, "actions: %v", hasher.actions)
+}
+
+// storeHasher answers HashByRev from a real mvcc store and fakes the rest.
+type storeHasher struct {
+	fakeHasher
+	store mvcc.HashStorage
+}
+
+func (h *storeHasher) HashByRev(rev int64) (mvcc.KeyValueHash, int64, error) {
+	return h.store.HashByRev(rev)
 }
 
 func TestCompactHashCheck(t *testing.T) {
