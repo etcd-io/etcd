@@ -154,6 +154,7 @@ func TestEmbedEtcdCloseClosesActivePeerConnections(t *testing.T) {
 	_, err = fmt.Fprintf(conn, "POST /raft HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nExpect: 100-continue\r\nX-Server-From: %s\r\nX-Server-Version: %s\r\nX-Min-Cluster-Version: %s\r\nX-Etcd-Cluster-ID: %s\r\n\r\n", e.Server.MemberID(), version.Version, version.MinClusterVersion, e.Server.Cluster().ID())
 	require.NoError(t, err)
 
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(testutil.RequestTimeout)))
 	reader := bufio.NewReader(conn)
 	statusLine, err := reader.ReadString('\n')
 	require.NoError(t, err)
@@ -161,6 +162,7 @@ func TestEmbedEtcdCloseClosesActivePeerConnections(t *testing.T) {
 	emptyLine, err := reader.ReadString('\n')
 	require.NoError(t, err)
 	require.Equal(t, "\r\n", emptyLine)
+	require.NoError(t, conn.SetReadDeadline(time.Time{}))
 
 	e.Close()
 	e = nil
