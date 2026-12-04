@@ -22,7 +22,9 @@ package embed_test
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -151,17 +153,26 @@ func TestEmbedEtcdCloseClosesActivePeerConnections(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close()
 
-	_, err = fmt.Fprintf(conn, "POST /raft HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nExpect: 100-continue\r\nX-Server-From: %s\r\nX-Server-Version: %s\r\nX-Min-Cluster-Version: %s\r\nX-Etcd-Cluster-ID: %s\r\n\r\n", e.Server.MemberID(), version.Version, version.MinClusterVersion, e.Server.Cluster().ID())
+	// Send only the headers, leaving the Raft handler waiting for the request body.
+	_, err = fmt.Fprintf(conn, "POST /raft HTTP/1.1\r\n"+
+		"Host: localhost\r\n"+
+		"Content-Length: 1\r\n"+
+		"Expect: 100-continue\r\n"+
+		"X-Server-From: %s\r\n"+
+		"X-Server-Version: %s\r\n"+
+		"X-Min-Cluster-Version: %s\r\n"+
+		"X-Etcd-Cluster-ID: %s\r\n"+
+		"\r\n",
+		e.Server.MemberID(), version.Version, version.MinClusterVersion, e.Server.Cluster().ID())
 	require.NoError(t, err)
 
+	// The server sends 100 Continue when the handler starts reading the body.
+	// Wait for it so shutdown encounters an active request, not an idle connection.
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(testutil.RequestTimeout)))
 	reader := bufio.NewReader(conn)
-	statusLine, err := reader.ReadString('\n')
+	resp, err := http.ReadResponse(reader, nil)
 	require.NoError(t, err)
-	require.Equal(t, "HTTP/1.1 100 Continue\r\n", statusLine)
-	emptyLine, err := reader.ReadString('\n')
-	require.NoError(t, err)
-	require.Equal(t, "\r\n", emptyLine)
+	require.Equal(t, http.StatusContinue, resp.StatusCode)
 	require.NoError(t, conn.SetReadDeadline(time.Time{}))
 
 	e.Close()
@@ -169,8 +180,7 @@ func TestEmbedEtcdCloseClosesActivePeerConnections(t *testing.T) {
 
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(100*time.Millisecond)))
 	_, err = reader.ReadByte()
-	require.Error(t, err)
-	require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
+	require.ErrorIs(t, err, io.EOF)
 }
 
 // testEmbedEtcdGracefulStop ensures embedded server stops
