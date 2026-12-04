@@ -990,6 +990,9 @@ func (cfg *Config) Validate() error {
 	if cfg.ElectionMs > maxElectionMs {
 		return fmt.Errorf("--election-timeout[%vms] is too long, and should be set less than %vms", cfg.ElectionMs, maxElectionMs)
 	}
+	if cfg.MaxLearners < 0 {
+		return fmt.Errorf("--max-learners must be >= 0 (set to %d)", cfg.MaxLearners)
+	}
 
 	// check this last since proxying in etcdmain may make this OK
 	if cfg.ListenClientUrls != nil && cfg.AdvertiseClientUrls == nil {
