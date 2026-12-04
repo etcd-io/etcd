@@ -15,12 +15,17 @@
 package etcdutl
 
 import (
+	"crypto/sha256"
+	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 	"gotest.tools/v3/assert"
 
+	bolt "go.etcd.io/bbolt"
+	"go.etcd.io/etcd/etcdutl/v3/snapshot"
 	"go.etcd.io/etcd/server/v3/lease"
 	"go.etcd.io/etcd/server/v3/storage/backend"
 	"go.etcd.io/etcd/server/v3/storage/mvcc"
@@ -142,4 +147,63 @@ func TestCalculateHashKV(t *testing.T) {
 				tc.name, result.Hash, result.HashRevision, result.CompactRevision)
 		})
 	}
+}
+
+func TestCalculateHashKVPreservesFile(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "snap.db")
+
+	b := backend.NewDefaultBackend(zap.NewNop(), dbPath)
+	st := mvcc.NewStore(zap.NewNop(), b, &lease.FakeLessor{}, mvcc.StoreConfig{})
+	st.Put([]byte("test-key"), []byte("test-value"), 1)
+	assert.NilError(t, st.Close())
+	assert.NilError(t, b.Close())
+
+	// Append a sha256 checksum trailer to simulate a snapshot file from `etcdctl snapshot save`.
+	data, err := os.ReadFile(dbPath)
+	assert.NilError(t, err)
+	sum := sha256.Sum256(data)
+	f, err := os.OpenFile(dbPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	assert.NilError(t, err)
+	_, err = f.Write(sum[:])
+	assert.NilError(t, err)
+	assert.NilError(t, f.Close())
+
+	before, err := os.ReadFile(dbPath)
+	assert.NilError(t, err)
+	beforeSum := sha256.Sum256(before)
+
+	result, err := calculateHashKV(dbPath, 0)
+	assert.NilError(t, err)
+	assert.Equal(t, uint32(645561629), result.Hash)
+	assert.Equal(t, int64(2), result.HashRevision)
+
+	after, err := os.ReadFile(dbPath)
+	assert.NilError(t, err)
+	afterSum := sha256.Sum256(after)
+	assert.DeepEqual(t, beforeSum, afterSum)
+
+	_, err = snapshot.NewV3(zap.NewNop()).Status(dbPath)
+	assert.NilError(t, err)
+}
+
+func TestCalculateHashKVRespectsFileLock(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+
+	b := backend.NewDefaultBackend(zap.NewNop(), dbPath)
+	st := mvcc.NewStore(zap.NewNop(), b, &lease.FakeLessor{}, mvcc.StoreConfig{})
+	st.Put([]byte("test-key"), []byte("test-value"), 1)
+	assert.NilError(t, st.Close())
+	assert.NilError(t, b.Close())
+
+	// Hold the exclusive file lock the way a running etcd member does.
+	db, err := bolt.Open(dbPath, 0o600, nil)
+	assert.NilError(t, err)
+	defer db.Close()
+
+	oldTimeout := FlockTimeout
+	FlockTimeout = 100 * time.Millisecond
+	defer func() { FlockTimeout = oldTimeout }()
+
+	_, err = calculateHashKV(dbPath, 0)
+	assert.ErrorContains(t, err, "timeout")
 }
