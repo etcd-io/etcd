@@ -16,6 +16,7 @@ package wal
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"hash/crc32"
 	"io"
@@ -68,6 +69,28 @@ func TestReadRecord(t *testing.T) {
 			t.Errorf("#%d: err = %v, want %v", i, e, tt.we)
 		}
 		rec = &walpb.Record{}
+	}
+}
+
+func TestReadRecordRejectsInvalidPadding(t *testing.T) {
+	data := append(append([]byte(nil), infoRecord...), 0, 0, 0)
+	// infoRecord serializes to 14 bytes and requires two padding bytes. Mark it
+	// as padded, but claim three bytes so the following frame would be misaligned.
+	binary.LittleEndian.PutUint64(data[:frameSizeBytes], uint64(14)|uint64(0x83)<<56)
+
+	f, err := createFileWithData(t, bytes.NewBuffer(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	decoder := NewDecoder(fileutil.NewFileReader(f))
+	err = decoder.Decode(&walpb.Record{})
+	if err == nil {
+		t.Fatal("Decode() succeeded with invalid padding length")
+	}
+	if got := decoder.LastOffset(); got != 0 {
+		t.Fatalf("LastOffset() = %d, want 0", got)
 	}
 }
 
