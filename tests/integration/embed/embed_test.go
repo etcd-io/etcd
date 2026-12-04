@@ -20,7 +20,11 @@
 package embed_test
 
 import (
+	"bufio"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -31,6 +35,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"go.etcd.io/etcd/api/v3/version"
 	"go.etcd.io/etcd/client/pkg/v3/testutil"
 	"go.etcd.io/etcd/client/pkg/v3/transport"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -126,6 +131,57 @@ func TestEmbedEtcd(t *testing.T) {
 
 func TestEmbedEtcdGracefulStopSecure(t *testing.T)   { testEmbedEtcdGracefulStop(t, true) }
 func TestEmbedEtcdGracefulStopInsecure(t *testing.T) { testEmbedEtcdGracefulStop(t, false) }
+
+func TestEmbedEtcdCloseClosesActivePeerConnections(t *testing.T) {
+	testutil.SkipTestIfShortMode(t, "Cannot start embedded cluster in --short tests")
+
+	cfg := embed.NewConfig()
+	urls := newEmbedURLs(false, 2)
+	setupEmbedCfg(cfg, []url.URL{urls[0]}, []url.URL{urls[1]})
+	cfg.Dir = filepath.Join(t.TempDir(), "embed-etcd")
+
+	e, err := embed.StartEtcd(cfg)
+	require.NoError(t, err)
+	defer func() {
+		if e != nil {
+			e.Close()
+		}
+	}()
+	<-e.Server.ReadyNotify()
+
+	conn, err := net.Dial("unix", urls[1].Host)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	// Send only the headers, leaving the Raft handler waiting for the request body.
+	_, err = fmt.Fprintf(conn, "POST /raft HTTP/1.1\r\n"+
+		"Host: localhost\r\n"+
+		"Content-Length: 1\r\n"+
+		"Expect: 100-continue\r\n"+
+		"X-Server-From: %s\r\n"+
+		"X-Server-Version: %s\r\n"+
+		"X-Min-Cluster-Version: %s\r\n"+
+		"X-Etcd-Cluster-ID: %s\r\n"+
+		"\r\n",
+		e.Server.MemberID(), version.Version, version.MinClusterVersion, e.Server.Cluster().ID())
+	require.NoError(t, err)
+
+	// The server sends 100 Continue when the handler starts reading the body.
+	// Wait for it so shutdown encounters an active request, not an idle connection.
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(testutil.RequestTimeout)))
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusContinue, resp.StatusCode)
+	require.NoError(t, conn.SetReadDeadline(time.Time{}))
+
+	e.Close()
+	e = nil
+
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(100*time.Millisecond)))
+	_, err = reader.ReadByte()
+	require.ErrorIs(t, err, io.EOF)
+}
 
 // testEmbedEtcdGracefulStop ensures embedded server stops
 // cutting existing transports.
