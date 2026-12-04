@@ -18,12 +18,17 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	
+	"context"
+	"os/exec"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"go.etcd.io/etcd/pkg/v3/expect"
 	"go.etcd.io/etcd/tests/v3/framework/e2e"
+	"go.etcd.io/etcd/pkg/v3/cobrautl"
 )
 
 func TestCtlV3PutTimeout(t *testing.T) { testCtl(t, putTest, withDefaultDialTimeout()) }
@@ -34,6 +39,21 @@ func TestCtlV3GetTimeout(t *testing.T) { testCtl(t, getTest, withDefaultDialTime
 
 func TestCtlV3GetFormat(t *testing.T) { testCtl(t, getFormatTest) }
 
+func TestCtlV3GetRejectsExtraArgs(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, e2e.BinPath.Etcdctl,
+		"--endpoints=127.0.0.1:0", "--command-timeout=1s",
+		"get", "a", "z", "extra",
+	)
+	output, err := cmd.CombinedOutput()
+
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr, "output: %s", output)
+	require.Equal(t, cobrautl.ExitBadArgs, exitErr.ExitCode(), "output: %s", output)
+	require.Contains(t, string(output), "get command needs one argument as key and an optional argument as range_end")
+}
 func TestCtlV3DelTimeout(t *testing.T) { testCtl(t, delTest, withDefaultDialTimeout()) }
 
 func TestCtlV3GetRevokedCRL(t *testing.T) {
