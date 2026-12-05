@@ -36,3 +36,8 @@ func CommitsForTest(b Backend) int64 {
 func IsDefragActiveForTest() bool {
 	return testutil.ToFloat64(isDefragActive) == 1
 }
+
+// SetFsyncDirForTest replaces b's directory sync with f.
+func SetFsyncDirForTest(b Backend, f func(dir string) error) {
+	b.(*backend).fsyncDir = f
+}
