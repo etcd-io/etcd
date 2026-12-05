@@ -28,6 +28,8 @@ type Lease struct {
 	ID           LeaseID
 	ttl          int64 // time to live of the lease in seconds
 	remainingTTL int64 // remaining time to live in seconds, if zero valued it is considered unset and the full ttl should be used
+	// checkpointGeneration is the last renew generation observed through checkpoint apply.
+	checkpointGeneration int64
 	// expiryMu protects concurrent accesses to expiry
 	expiryMu sync.RWMutex
 	// expiry is time when lease should expire. no expiration when expiry.IsZero() is true
@@ -53,7 +55,12 @@ func (l *Lease) expired() bool {
 }
 
 func (l *Lease) persistTo(b backend.Backend) {
-	lpb := leasepb.Lease{ID: int64(l.ID), TTL: l.ttl, RemainingTTL: l.remainingTTL}
+	lpb := leasepb.Lease{
+		ID:                   int64(l.ID),
+		TTL:                  l.ttl,
+		RemainingTTL:         l.remainingTTL,
+		CheckpointGeneration: l.checkpointGeneration,
+	}
 	tx := b.BatchTx()
 	tx.LockInsideApply()
 	defer tx.Unlock()

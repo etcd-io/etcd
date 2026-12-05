@@ -272,7 +272,7 @@ func TestLessorRenewWithCheckpointer(t *testing.T) {
 	le := newLessor(lg, be, clusterLatest(), LessorConfig{MinLeaseTTL: minLeaseTTL})
 	fakerCheckerpointer := func(ctx context.Context, cp *pb.LeaseCheckpointRequest) error {
 		for _, cp := range cp.GetCheckpoints() {
-			le.Checkpoint(LeaseID(cp.GetID()), cp.GetRemaining_TTL())
+			le.Checkpoint(LeaseID(cp.GetID()), cp.GetRemaining_TTL(), cp.GetRenewGeneration())
 		}
 		return nil
 	}
@@ -302,6 +302,75 @@ func TestLessorRenewWithCheckpointer(t *testing.T) {
 	l = le.Lookup(l.ID)
 	if l.Remaining() < 9*time.Second {
 		t.Errorf("failed to renew the lease")
+	}
+}
+
+func TestLessorRenewAlwaysReplicatesGeneration(t *testing.T) {
+	lg := zap.NewNop()
+	dir, be := NewTestBackend(t)
+	defer be.Close()
+	defer os.RemoveAll(dir)
+
+	le := newLessor(lg, be, clusterLatest(), LessorConfig{MinLeaseTTL: minLeaseTTL})
+	defer le.Stop()
+	le.Promote(0)
+
+	l, err := le.Grant(1, minLeaseTTL)
+	if err != nil {
+		t.Fatalf("failed to grant lease (%v)", err)
+	}
+
+	gotGenerations := make([]int64, 0, 2)
+	le.SetCheckpointer(func(ctx context.Context, cp *pb.LeaseCheckpointRequest) error {
+		if len(cp.Checkpoints) != 1 {
+			t.Fatalf("expected one checkpoint request, got %d", len(cp.Checkpoints))
+		}
+		c := cp.Checkpoints[0]
+		gotGenerations = append(gotGenerations, c.GetRenewGeneration())
+		return le.Checkpoint(LeaseID(c.GetID()), c.GetRemaining_TTL(), c.GetRenewGeneration())
+	})
+
+	if _, err := le.Renew(l.ID); err != nil {
+		t.Fatalf("first renew failed: %v", err)
+	}
+	if _, err := le.Renew(l.ID); err != nil {
+		t.Fatalf("second renew failed: %v", err)
+	}
+
+	if !reflect.DeepEqual(gotGenerations, []int64{1, 2}) {
+		t.Fatalf("renew generations = %v, want [1 2]", gotGenerations)
+	}
+}
+
+func TestLessorCheckpointDropsOlderGeneration(t *testing.T) {
+	lg := zap.NewNop()
+	dir, be := NewTestBackend(t)
+	defer be.Close()
+	defer os.RemoveAll(dir)
+
+	le := newLessor(lg, be, clusterLatest(), LessorConfig{MinLeaseTTL: minLeaseTTL})
+	defer le.Stop()
+
+	l, err := le.Grant(1, 10)
+	if err != nil {
+		t.Fatalf("failed to grant lease (%v)", err)
+	}
+
+	if err := le.Checkpoint(l.ID, 4, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := le.Checkpoint(l.ID, 0, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := le.Checkpoint(l.ID, 3, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	if l.remainingTTL != 0 {
+		t.Fatalf("remainingTTL = %d, want 0", l.remainingTTL)
+	}
+	if l.checkpointGeneration != 2 {
+		t.Fatalf("checkpointGeneration = %d, want 2", l.checkpointGeneration)
 	}
 }
 
@@ -593,7 +662,7 @@ func TestLessorCheckpointsRestoredOnPromote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	le.Checkpoint(l.ID, 5)
+	le.Checkpoint(l.ID, 5, 0)
 	le.Promote(0)
 	remaining := l.Remaining().Seconds()
 	if !(remaining > 4 && remaining < 5) {
@@ -656,7 +725,7 @@ func TestLessorCheckpointPersistenceAfterRestart(t *testing.T) {
 			if l.getRemainingTTL() != ttl {
 				t.Errorf("getRemainingTTL() = %d, expected: %d", l.getRemainingTTL(), ttl)
 			}
-			le.Checkpoint(2, checkpointTTL)
+			le.Checkpoint(2, checkpointTTL, 0)
 			if l.getRemainingTTL() != checkpointTTL {
 				t.Errorf("getRemainingTTL() = %d, expected: %d", l.getRemainingTTL(), checkpointTTL)
 			}

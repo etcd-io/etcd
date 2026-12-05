@@ -911,6 +911,10 @@ message LeaseCheckpoint {
 
   // Remaining_TTL is the remaining time until expiry of the lease.
   int64 remaining_TTL = 2;
+
+  // RenewGeneration is incremented on every successful renew and is used
+  // to reject stale checkpoints from older renew generations.
+  int64 renew_generation = 3 [(versionpb.etcd_version_field)="3.8"];
 }
 
 message LeaseCheckpointRequest {

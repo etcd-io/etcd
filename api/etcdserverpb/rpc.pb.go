@@ -2647,8 +2647,11 @@ type LeaseCheckpoint struct {
 	ID int64 `protobuf:"varint,1,opt,name=ID,proto3" json:"ID,omitempty"`
 	// Remaining_TTL is the remaining time until expiry of the lease.
 	Remaining_TTL int64 `protobuf:"varint,2,opt,name=remaining_TTL,json=remainingTTL,proto3" json:"remaining_TTL,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// RenewGeneration is incremented on every successful renew and is used
+	// to reject stale checkpoints from older renew generations.
+	RenewGeneration int64 `protobuf:"varint,3,opt,name=renew_generation,json=renewGeneration,proto3" json:"renew_generation,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *LeaseCheckpoint) Reset() {
@@ -2691,6 +2694,13 @@ func (x *LeaseCheckpoint) GetID() int64 {
 func (x *LeaseCheckpoint) GetRemaining_TTL() int64 {
 	if x != nil {
 		return x.Remaining_TTL
+	}
+	return 0
+}
+
+func (x *LeaseCheckpoint) GetRenewGeneration() int64 {
+	if x != nil {
+		return x.RenewGeneration
 	}
 	return 0
 }
@@ -6340,10 +6350,11 @@ const file_rpc_proto_rawDesc = "" +
 	"\x12LeaseRevokeRequest\x12\x0e\n" +
 	"\x02ID\x18\x01 \x01(\x03R\x02ID:\a\x82\xb5\x18\x033.0\"T\n" +
 	"\x13LeaseRevokeResponse\x124\n" +
-	"\x06header\x18\x01 \x01(\v2\x1c.etcdserverpb.ResponseHeaderR\x06header:\a\x82\xb5\x18\x033.0\"O\n" +
+	"\x06header\x18\x01 \x01(\v2\x1c.etcdserverpb.ResponseHeaderR\x06header:\a\x82\xb5\x18\x033.0\"z\n" +
 	"\x0fLeaseCheckpoint\x12\x0e\n" +
 	"\x02ID\x18\x01 \x01(\x03R\x02ID\x12#\n" +
-	"\rremaining_TTL\x18\x02 \x01(\x03R\fremainingTTL:\a\x82\xb5\x18\x033.4\"b\n" +
+	"\rremaining_TTL\x18\x02 \x01(\x03R\fremainingTTL\x12)\n" +
+	"\x10renew_generation\x18\x03 \x01(\x03R\x0frenewGeneration:\a\x82\xb5\x18\x033.4\"b\n" +
 	"\x16LeaseCheckpointRequest\x12?\n" +
 	"\vcheckpoints\x18\x01 \x03(\v2\x1d.etcdserverpb.LeaseCheckpointR\vcheckpoints:\a\x82\xb5\x18\x033.4\"X\n" +
 	"\x17LeaseCheckpointResponse\x124\n" +
