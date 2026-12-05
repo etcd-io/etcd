@@ -370,6 +370,22 @@ func NewServer(cfg config.ServerConfig) (srv *EtcdServer, err error) {
 	srv.kv = mvcc.New(srv.Logger(), srv.be, srv.lessor, mvccStoreConfig)
 	srv.corruptionChecker = newCorruptionChecker(cfg.Logger, srv, srv.kv.HashStorage())
 
+	// The backend was just replaced by a snapshot db recovered from disk: a
+	// previous run crashed between raft persisting the snapshot to the WAL
+	// and the apply completing. The /raft/snapshot stream and SaveDBFrom
+	// carry no integrity protection, and bbolt does not checksum data pages,
+	// so verify the restored state against peers before this member serves
+	// anything (issue #22928). Fail closed on a confirmed mismatch: the db
+	// is quarantined so a restart cannot silently re-adopt it, and the
+	// member refuses to start.
+	if b.storage.backend.snapshotAdopted {
+		if err = srv.corruptionChecker.SnapshotCheck(); err != nil {
+			quarantineBackendFile(cfg.Logger, cfg.BackendPath())
+			cfg.Logger.Error("snapshot corruption check failed", zap.Error(err))
+			return nil, err
+		}
+	}
+
 	srv.authStore = auth.NewAuthStore(srv.Logger(), schema.NewAuthBackend(srv.Logger(), srv.be), tp, int(cfg.BcryptCost))
 
 	newSrv := srv // since srv == nil in defer if srv is returned as nil
@@ -1127,6 +1143,21 @@ func (s *EtcdServer) applySnapshot(ep *etcdProgress, toApply *toApply) {
 	s.cluster.Recover(api.UpdateCapability)
 
 	lg.Info("restored cluster configuration")
+
+	// Verify the restored snapshot against peers before serving its state.
+	// The /raft/snapshot stream and SaveDBFrom carry no digest, and bbolt
+	// does not checksum leaf or branch pages, so corruption that survives
+	// mvccpb framing would otherwise be applied and served silently
+	// (issue #22928). The check needs the cluster configuration recovered
+	// above to know which peers to ask. On a confirmed mismatch fail closed,
+	// like other unrecoverable apply errors: quarantine the adopted db so a
+	// restart cannot silently re-adopt it, then panic. Inconclusive checks
+	// (peers unreachable or compacted past the snapshot revision) proceed.
+	if err := s.corruptionChecker.SnapshotCheck(); err != nil {
+		quarantineBackendFile(lg, s.Cfg.BackendPath())
+		lg.Panic("failed to verify snapshot against peers", zap.Error(err))
+	}
+
 	lg.Info("removing old peers from network")
 
 	// recover raft transport
