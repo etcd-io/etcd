@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -40,6 +41,13 @@ type CorruptionChecker interface {
 	InitialCheck() error
 	PeriodicCheck() error
 	CompactHashCheck()
+	// SnapshotCheck verifies the KV state restored from a database snapshot
+	// that the member is adopting, either while applying a Raft snapshot
+	// received from the leader (EtcdServer.applySnapshot) or while
+	// bootstrapping from a snapshot db left on disk by a crash (bootstrap).
+	// It returns an error on a confirmed mismatch with peers; the caller
+	// must fail closed (quarantine the db, panic or refuse to start).
+	SnapshotCheck() error
 }
 
 type corruptionChecker struct {
@@ -94,6 +102,61 @@ func (cm *corruptionChecker) InitialCheck() error {
 		zap.Duration("timeout", cm.hasher.ReqTimeout()),
 	)
 
+	if err := cm.compareHashWithPeers(); err != nil {
+		return err
+	}
+
+	cm.lg.Info(
+		"initial corruption checking passed; no corruption",
+		zap.String("local-member-id", cm.hasher.MemberID().String()),
+	)
+	return nil
+}
+
+// SnapshotCheck compares the KV state restored from a database snapshot with
+// peers when the member adopts the snapshot: either in applySnapshot, right
+// after s.kv.Restore(newbe) and the cluster configuration recovery, or at
+// boot when recoverSnapshotBackend replaced the backend with a snap.db left
+// by a crash. The /raft/snapshot stream (rafthttp) and Snapshotter.SaveDBFrom
+// carry no integrity protection, and bbolt does not checksum leaf or branch
+// pages, so corruption that survives mvccpb framing would otherwise be
+// restored and served silently (issue #22928).
+//
+// The comparison rule matches InitialCheck: only a different hash at the same
+// compact revision counts as confirmed corruption. Peers that cannot answer
+// comparably (unreachable, ErrCompacted, ErrFutureRev, cluster ID mismatch,
+// different compact revision) leave the check inconclusive and the snapshot is
+// adopted (best effort).
+//
+// Callers must fail closed on the returned error: quarantine the adopted
+// database with quarantineBackendFile so a restart cannot silently re-adopt
+// it, then panic (apply path) or refuse to start (bootstrap path).
+func (cm *corruptionChecker) SnapshotCheck() error {
+	cm.lg.Info(
+		"starting snapshot corruption check",
+		zap.String("local-member-id", cm.hasher.MemberID().String()),
+		zap.Duration("timeout", cm.hasher.ReqTimeout()),
+	)
+
+	if err := cm.compareHashWithPeers(); err != nil {
+		return err
+	}
+
+	cm.lg.Info(
+		"snapshot corruption check passed; no corruption",
+		zap.String("local-member-id", cm.hasher.MemberID().String()),
+	)
+	return nil
+}
+
+// compareHashWithPeers hashes the local KV store at its current revision and
+// compares it with the hashes reported by peers over /members/hashkv at the
+// same revision. It returns an error only on a confirmed mismatch: some peer
+// reported a different hash while having the same compact revision. Every
+// other outcome (peer unreachable, ErrCompacted, ErrFutureRev, cluster ID
+// mismatch, or compact revision difference) is inconclusive and does not
+// fail the check.
+func (cm *corruptionChecker) compareHashWithPeers() error {
 	h, _, err := cm.hasher.HashByRev(0)
 	if err != nil {
 		return fmt.Errorf("%s failed to fetch hash (%w)", cm.hasher.MemberID(), err)
@@ -168,12 +231,32 @@ func (cm *corruptionChecker) InitialCheck() error {
 	if mismatch > 0 {
 		return fmt.Errorf("%s found data inconsistency with peers", cm.hasher.MemberID())
 	}
-
-	cm.lg.Info(
-		"initial corruption checking passed; no corruption",
-		zap.String("local-member-id", cm.hasher.MemberID().String()),
-	)
 	return nil
+}
+
+// quarantineBackendFile renames a suspect adopted database file aside so a
+// restart cannot silently re-adopt it. After a confirmed hash mismatch the
+// member must fail closed; without the rename, a restart would reopen the
+// same corrupt db (its consistent index already equals the snapshot index)
+// and serve the diverged state without any check (issue #22928). Best
+// effort: if the rename fails the member still fails closed, but operators
+// must remove the db manually before restarting.
+func quarantineBackendFile(lg *zap.Logger, path string) {
+	quarantinePath := path + ".corrupt"
+	if err := os.Rename(path, quarantinePath); err != nil {
+		lg.Warn(
+			"failed to quarantine suspect database file",
+			zap.String("path", path),
+			zap.String("quarantined-path", quarantinePath),
+			zap.Error(err),
+		)
+		return
+	}
+	lg.Warn(
+		"quarantined suspect database file; restore the member (remove and re-add it, or restore from a healthy snapshot or backup) before restarting",
+		zap.String("path", path),
+		zap.String("quarantined-path", quarantinePath),
+	)
 }
 
 func (cm *corruptionChecker) PeriodicCheck() error {
