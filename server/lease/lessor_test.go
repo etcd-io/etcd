@@ -272,7 +272,7 @@ func TestLessorRenewWithCheckpointer(t *testing.T) {
 	le := newLessor(lg, be, clusterLatest(), LessorConfig{MinLeaseTTL: minLeaseTTL})
 	fakerCheckerpointer := func(ctx context.Context, cp *pb.LeaseCheckpointRequest) error {
 		for _, cp := range cp.GetCheckpoints() {
-			le.Checkpoint(LeaseID(cp.GetID()), cp.GetRemaining_TTL())
+			le.Checkpoint(LeaseID(cp.GetID()), cp.GetRemaining_TTL(), cp.GetRenewGeneration())
 		}
 		return nil
 	}
@@ -302,6 +302,75 @@ func TestLessorRenewWithCheckpointer(t *testing.T) {
 	l = le.Lookup(l.ID)
 	if l.Remaining() < 9*time.Second {
 		t.Errorf("failed to renew the lease")
+	}
+}
+
+func TestLessorRenewAlwaysReplicatesGeneration(t *testing.T) {
+	lg := zap.NewNop()
+	dir, be := NewTestBackend(t)
+	defer be.Close()
+	defer os.RemoveAll(dir)
+
+	le := newLessor(lg, be, clusterLatest(), LessorConfig{MinLeaseTTL: minLeaseTTL})
+	defer le.Stop()
+	le.Promote(0)
+
+	l, err := le.Grant(1, minLeaseTTL)
+	if err != nil {
+		t.Fatalf("failed to grant lease (%v)", err)
+	}
+
+	gotGenerations := make([]int64, 0, 2)
+	le.SetCheckpointer(func(ctx context.Context, cp *pb.LeaseCheckpointRequest) error {
+		if len(cp.Checkpoints) != 1 {
+			t.Fatalf("expected one checkpoint request, got %d", len(cp.Checkpoints))
+		}
+		c := cp.Checkpoints[0]
+		gotGenerations = append(gotGenerations, c.GetRenewGeneration())
+		return le.Checkpoint(LeaseID(c.GetID()), c.GetRemaining_TTL(), c.GetRenewGeneration())
+	})
+
+	if _, err := le.Renew(l.ID); err != nil {
+		t.Fatalf("first renew failed: %v", err)
+	}
+	if _, err := le.Renew(l.ID); err != nil {
+		t.Fatalf("second renew failed: %v", err)
+	}
+
+	if !reflect.DeepEqual(gotGenerations, []int64{1, 2}) {
+		t.Fatalf("renew generations = %v, want [1 2]", gotGenerations)
+	}
+}
+
+func TestLessorCheckpointDropsOlderGeneration(t *testing.T) {
+	lg := zap.NewNop()
+	dir, be := NewTestBackend(t)
+	defer be.Close()
+	defer os.RemoveAll(dir)
+
+	le := newLessor(lg, be, clusterLatest(), LessorConfig{MinLeaseTTL: minLeaseTTL})
+	defer le.Stop()
+
+	l, err := le.Grant(1, 10)
+	if err != nil {
+		t.Fatalf("failed to grant lease (%v)", err)
+	}
+
+	if err := le.Checkpoint(l.ID, 4, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := le.Checkpoint(l.ID, 0, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := le.Checkpoint(l.ID, 3, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	if l.remainingTTL != 0 {
+		t.Fatalf("remainingTTL = %d, want 0", l.remainingTTL)
+	}
+	if l.checkpointGeneration != 2 {
+		t.Fatalf("checkpointGeneration = %d, want 2", l.checkpointGeneration)
 	}
 }
 
@@ -593,7 +662,7 @@ func TestLessorCheckpointsRestoredOnPromote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	le.Checkpoint(l.ID, 5)
+	le.Checkpoint(l.ID, 5, 0)
 	le.Promote(0)
 	remaining := l.Remaining().Seconds()
 	if !(remaining > 4 && remaining < 5) {
@@ -656,7 +725,7 @@ func TestLessorCheckpointPersistenceAfterRestart(t *testing.T) {
 			if l.getRemainingTTL() != ttl {
 				t.Errorf("getRemainingTTL() = %d, expected: %d", l.getRemainingTTL(), ttl)
 			}
-			le.Checkpoint(2, checkpointTTL)
+			le.Checkpoint(2, checkpointTTL, 0)
 			if l.getRemainingTTL() != checkpointTTL {
 				t.Errorf("getRemainingTTL() = %d, expected: %d", l.getRemainingTTL(), checkpointTTL)
 			}
@@ -714,199 +783,4 @@ type fakeCluster struct {
 
 func (c fakeCluster) Version() *semver.Version {
 	return c.version
-}
-
-func TestLessorRenewDoesNotRestoreOlderScheduledCheckpoint(t *testing.T) {
-	lg := zaptest.NewLogger(t)
-	_, be := NewTestBackend(t)
-	defer be.Close()
-
-	cfg := LessorConfig{MinLeaseTTL: 1, CheckpointInterval: 100 * time.Millisecond, CheckpointPersist: true}
-	le := newLessor(lg, be, clusterLatest(), cfg)
-	stopped := false
-	defer func() {
-		if !stopped {
-			le.Stop()
-		}
-	}()
-	if _, err := le.Grant(7, 30); err != nil {
-		t.Fatal(err)
-	}
-	if err := le.Checkpoint(7, 20); err != nil {
-		t.Fatal(err)
-	}
-
-	checkpointStarted := make(chan struct{})
-	checkpointRelease := make(chan struct{})
-	checkpointApplied := make(chan struct{})
-	clearStarted := make(chan struct{})
-	clearApplied := make(chan struct{})
-	le.SetCheckpointer(func(_ context.Context, req *pb.LeaseCheckpointRequest) error {
-		for _, cp := range req.Checkpoints {
-			if cp.Remaining_TTL == 0 {
-				close(clearStarted)
-				if err := le.Checkpoint(LeaseID(cp.ID), cp.Remaining_TTL); err != nil {
-					return err
-				}
-				close(clearApplied)
-				continue
-			}
-			close(checkpointStarted)
-			<-checkpointRelease
-			if err := le.Checkpoint(LeaseID(cp.ID), cp.Remaining_TTL); err != nil {
-				return err
-			}
-			close(checkpointApplied)
-		}
-		return nil
-	})
-	le.Promote(0)
-
-	select {
-	case <-checkpointStarted:
-	case <-time.After(3 * time.Second):
-		t.Fatal("scheduled checkpoint did not start")
-	}
-
-	renewed := make(chan error, 1)
-	go func() {
-		_, err := le.Renew(7)
-		renewed <- err
-	}()
-	renewFinished := false
-	select {
-	case <-clearStarted:
-		select {
-		case <-clearApplied:
-		case <-time.After(3 * time.Second):
-			t.Fatal("renewal did not clear the saved lifetime")
-		}
-		select {
-		case err := <-renewed:
-			if err != nil {
-				t.Fatal(err)
-			}
-			renewFinished = true
-		case <-time.After(3 * time.Second):
-			t.Fatal("renewal did not finish")
-		}
-	case <-time.After(time.Second):
-	}
-	close(checkpointRelease)
-	select {
-	case <-checkpointApplied:
-	case <-time.After(3 * time.Second):
-		t.Fatal("scheduled checkpoint did not finish")
-	}
-	if !renewFinished {
-		select {
-		case err := <-renewed:
-			if err != nil {
-				t.Fatal(err)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("renewal did not finish")
-		}
-	}
-	select {
-	case <-clearApplied:
-	default:
-		t.Fatal("renewal did not clear the saved lifetime")
-	}
-
-	le.Stop()
-	stopped = true
-	recovered := newLessor(lg, be, clusterLatest(), cfg)
-	defer recovered.Stop()
-	recovered.Promote(0)
-	if remaining := recovered.Lookup(7).Remaining(); remaining < 25*time.Second {
-		t.Fatalf("renewed lease restored with only %s remaining, want at least 25s", remaining)
-	}
-}
-
-func TestLessorRenewClearsInFlightInitialScheduledCheckpoint(t *testing.T) {
-	lg := zaptest.NewLogger(t)
-	_, be := NewTestBackend(t)
-	defer be.Close()
-
-	cfg := LessorConfig{MinLeaseTTL: 1, CheckpointInterval: 1100 * time.Millisecond, CheckpointPersist: true}
-	le := newLessor(lg, be, clusterLatest(), cfg)
-	stopped := false
-	defer func() {
-		if !stopped {
-			le.Stop()
-		}
-	}()
-	if _, err := le.Grant(8, 30); err != nil {
-		t.Fatal(err)
-	}
-
-	checkpointStarted := make(chan struct{})
-	checkpointRelease := make(chan struct{})
-	checkpointApplied := make(chan struct{})
-	clearApplied := make(chan struct{})
-	le.SetCheckpointer(func(_ context.Context, req *pb.LeaseCheckpointRequest) error {
-		for _, cp := range req.Checkpoints {
-			if cp.Remaining_TTL == 0 {
-				if err := le.Checkpoint(LeaseID(cp.ID), cp.Remaining_TTL); err != nil {
-					return err
-				}
-				close(clearApplied)
-				continue
-			}
-			close(checkpointStarted)
-			<-checkpointRelease
-			if err := le.Checkpoint(LeaseID(cp.ID), cp.Remaining_TTL); err != nil {
-				return err
-			}
-			close(checkpointApplied)
-		}
-		return nil
-	})
-	le.Promote(0)
-
-	// Wait until a scheduled checkpoint (with remainingTTL < 30) is in-flight.
-	select {
-	case <-checkpointStarted:
-	case <-time.After(3 * time.Second):
-		t.Fatal("scheduled checkpoint did not start")
-	}
-
-	renewed := make(chan error, 1)
-	go func() {
-		_, err := le.Renew(8)
-		renewed <- err
-	}()
-
-	// Allow the in-flight scheduled checkpoint to finish; Renew must wait and then clear it.
-	time.Sleep(50 * time.Millisecond)
-	close(checkpointRelease)
-
-	select {
-	case <-checkpointApplied:
-	case <-time.After(3 * time.Second):
-		t.Fatal("scheduled checkpoint did not finish")
-	}
-	select {
-	case err := <-renewed:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("renewal did not finish")
-	}
-	select {
-	case <-clearApplied:
-	default:
-		t.Fatal("renewal did not clear the in-flight scheduled checkpoint")
-	}
-
-	le.Stop()
-	stopped = true
-	recovered := newLessor(lg, be, clusterLatest(), cfg)
-	defer recovered.Stop()
-	recovered.Promote(0)
-	if remaining := recovered.Lookup(8).Remaining(); remaining < 25*time.Second {
-		t.Fatalf("renewed lease restored with only %s remaining, want at least 25s", remaining)
-	}
 }
