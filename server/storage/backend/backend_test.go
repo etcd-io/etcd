@@ -509,17 +509,25 @@ func TestBackendDefragSyncsDirAfterRename(t *testing.T) {
 			tx.Unlock()
 			b.ForceCommit()
 
-			var synced []string
-			backend.WrapFsyncDirForTest(b, func(dir string, fsync func(string) error) error {
-				tmpFiles, err := filepath.Glob(filepath.Join(dir, "db.tmp.*"))
+			var (
+				calls    int
+				gotDir   string
+				tmpFiles []string
+			)
+			backend.SetFsyncDirForTest(b, func(dir string) error {
+				calls++
+				gotDir = dir
+				var err error
+				tmpFiles, err = filepath.Glob(filepath.Join(dir, "db.tmp.*"))
 				require.NoError(t, err)
-				assert.Emptyf(t, tmpFiles, "directory synced before the defragmented db was renamed into place")
-				synced = append(synced, dir)
-				return fsync(dir)
+				return nil
 			})
 
 			require.NoError(t, b.Defrag())
-			assert.Equal(t, []string{filepath.Dir(dbPath)}, synced)
+
+			require.Equal(t, 1, calls)
+			require.Equal(t, filepath.Dir(dbPath), gotDir)
+			require.Empty(t, tmpFiles, "directory synced before the defragmented db was renamed into place")
 		})
 	}
 }

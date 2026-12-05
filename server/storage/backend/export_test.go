@@ -37,10 +37,7 @@ func IsDefragActiveForTest() bool {
 	return testutil.ToFloat64(isDefragActive) == 1
 }
 
-// WrapFsyncDirForTest replaces b's directory sync with f, which receives the
-// directory and the original sync function.
-func WrapFsyncDirForTest(b Backend, f func(dir string, fsync func(string) error) error) {
-	be := b.(*backend)
-	orig := be.fsyncDir
-	be.fsyncDir = func(dir string) error { return f(dir, orig) }
+// SetFsyncDirForTest replaces b's directory sync with f.
+func SetFsyncDirForTest(b Backend, f func(dir string) error) {
+	b.(*backend).fsyncDir = f
 }
