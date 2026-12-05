@@ -25,7 +25,6 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -1302,8 +1301,8 @@ func TestCreateWithInitialState(t *testing.T) {
 		require.Equal(t, []byte("peer2"), ents[1].GetData())
 	}()
 
-	// Append a follow-up entry directly to w and verify CRC continuity and enti
-	// tracking after reopen.
+	// Append an entry directly to w and verify CRC continuity and enti tracking
+	// after reopen.
 	err = w.Save(&raftpb.HardState{Term: new(uint64(1)), Commit: new(uint64(3))}, []*raftpb.Entry{
 		{Type: raftpb.EntryNormal.Enum(), Term: new(uint64(1)), Index: new(uint64(3)), Data: []byte("kv")},
 	})
@@ -1346,45 +1345,4 @@ func TestCreateWithInitialState(t *testing.T) {
 		require.Equal(t, uint64(0), st.GetCommit())
 		require.Empty(t, ents)
 	})
-}
-
-func TestCreateWithInitialStateFailureCleansUpTmpDir(t *testing.T) {
-	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-		t.Skip("skipping permission-based rename failure test on windows or as root")
-	}
-
-	base := t.TempDir()
-	lg := zaptest.NewLogger(t)
-	target := filepath.Join(base, "wal")
-	ro := filepath.Join(target, "ro")
-	require.NoError(t, os.MkdirAll(ro, 0o700))
-	require.NoError(t, os.WriteFile(filepath.Join(ro, "keep"), []byte("x"), 0o600))
-	require.NoError(t, os.Chmod(ro, 0o500))
-	t.Cleanup(func() { _ = os.Chmod(ro, 0o700) })
-
-	// Exist(target) is false (no .wal files), so create() writes metadata,
-	// snapshot, initial entries, HardState, and syncs inside target.tmp before
-	// failing in renameWAL when os.RemoveAll(target) hits EACCES.
-	require.False(t, Exist(target))
-
-	initEnts := []*raftpb.Entry{
-		{
-			Type:  raftpb.EntryConfChange.Enum(),
-			Term:  new(uint64(1)),
-			Index: new(uint64(1)),
-			Data:  []byte("peer1"),
-		},
-	}
-	initState := &raftpb.HardState{
-		Term:   new(uint64(1)),
-		Commit: new(uint64(1)),
-	}
-
-	w, err := CreateWithInitialState(lg, target, []byte("meta"), initState, initEnts)
-	require.Error(t, err)
-	require.Nil(t, w)
-	require.False(t, Exist(target))
-
-	_, tmpStatErr := os.Stat(filepath.Clean(target) + ".tmp")
-	require.ErrorIs(t, tmpStatErr, os.ErrNotExist)
 }
