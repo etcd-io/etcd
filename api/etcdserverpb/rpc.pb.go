@@ -6350,11 +6350,11 @@ const file_rpc_proto_rawDesc = "" +
 	"\x12LeaseRevokeRequest\x12\x0e\n" +
 	"\x02ID\x18\x01 \x01(\x03R\x02ID:\a\x82\xb5\x18\x033.0\"T\n" +
 	"\x13LeaseRevokeResponse\x124\n" +
-	"\x06header\x18\x01 \x01(\v2\x1c.etcdserverpb.ResponseHeaderR\x06header:\a\x82\xb5\x18\x033.0\"z\n" +
+	"\x06header\x18\x01 \x01(\v2\x1c.etcdserverpb.ResponseHeaderR\x06header:\a\x82\xb5\x18\x033.0\"\x83\x01\n" +
 	"\x0fLeaseCheckpoint\x12\x0e\n" +
 	"\x02ID\x18\x01 \x01(\x03R\x02ID\x12#\n" +
-	"\rremaining_TTL\x18\x02 \x01(\x03R\fremainingTTL\x12)\n" +
-	"\x10renew_generation\x18\x03 \x01(\x03R\x0frenewGeneration:\a\x82\xb5\x18\x033.4\"b\n" +
+	"\rremaining_TTL\x18\x02 \x01(\x03R\fremainingTTL\x122\n" +
+	"\x10renew_generation\x18\x03 \x01(\x03B\a\x8a\xb5\x18\x033.8R\x0frenewGeneration:\a\x82\xb5\x18\x033.4\"b\n" +
 	"\x16LeaseCheckpointRequest\x12?\n" +
 	"\vcheckpoints\x18\x01 \x03(\v2\x1d.etcdserverpb.LeaseCheckpointR\vcheckpoints:\a\x82\xb5\x18\x033.4\"X\n" +
 	"\x17LeaseCheckpointResponse\x124\n" +

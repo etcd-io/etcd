@@ -369,12 +369,14 @@ func (le *lessor) Checkpoint(id LeaseID, remainingTTL int64, renewGeneration int
 	defer le.mu.Unlock()
 
 	if l, ok := le.leaseMap[id]; ok {
-		if renewGeneration < l.checkpointGeneration {
-			// A stale checkpoint from an older renew generation must not overwrite
-			// the remainingTTL of a newer renewal.
-			return nil
+		if le.shouldUseRenewGeneration() {
+			if renewGeneration < l.checkpointGeneration {
+				// A stale checkpoint from an older renew generation must not overwrite
+				// the remainingTTL of a newer renewal.
+				return nil
+			}
+			l.checkpointGeneration = renewGeneration
 		}
-		l.checkpointGeneration = renewGeneration
 		// when checkpointing, we only update the remainingTTL, Promote is responsible for applying this to lease expiry
 		l.remainingTTL = remainingTTL
 		if le.shouldPersistCheckpoints() {
@@ -391,6 +393,14 @@ func (le *lessor) Checkpoint(id LeaseID, remainingTTL int64, renewGeneration int
 func (le *lessor) shouldPersistCheckpoints() bool {
 	cv := le.cluster.Version()
 	return le.checkpointPersist || (cv != nil && greaterOrEqual(*cv, version.V3_6))
+}
+
+func (le *lessor) shouldUseRenewGeneration() bool {
+	if le.cluster == nil {
+		return false
+	}
+	cv := le.cluster.Version()
+	return cv != nil && greaterOrEqual(*cv, version.V3_8)
 }
 
 func greaterOrEqual(first, second semver.Version) bool {
@@ -414,8 +424,6 @@ func (le *lessor) Renew(id LeaseID) (int64, error) {
 		le.mu.RUnlock()
 		return -1, ErrLeaseNotFound
 	}
-	hasCheckpointer := le.cp != nil
-	renewGeneration := l.checkpointGeneration + 1
 
 	le.mu.RUnlock()
 	if l.expired() {
@@ -436,9 +444,39 @@ func (le *lessor) Renew(id LeaseID) (int64, error) {
 
 	// gofail: var beforeCheckpointInLeaseRenew struct{}
 
-	// Always replicate renew generation updates through checkpoint apply so old
-	// checkpoints can be rejected deterministically.
-	if hasCheckpointer {
+	le.mu.Lock()
+	if !le.isPrimary() {
+		le.mu.Unlock()
+		return -1, ErrNotPrimary
+	}
+	l = le.leaseMap[id]
+	if l == nil {
+		le.mu.Unlock()
+		return -1, ErrLeaseNotFound
+	}
+	hasCheckpointer := le.cp != nil
+	useRenewGen := le.shouldUseRenewGeneration()
+	clearRemainingTTL := hasCheckpointer && (useRenewGen || l.remainingTTL > 0)
+	var renewGeneration int64
+	if useRenewGen {
+		renewGeneration = l.checkpointGeneration + 1
+	}
+	l.renewingCount++
+	renewed := false
+	defer func() {
+		if !renewed {
+			le.mu.Lock()
+			if leaseObj := le.leaseMap[id]; leaseObj != nil && leaseObj.renewingCount > 0 {
+				leaseObj.renewingCount--
+			}
+			le.mu.Unlock()
+		}
+	}()
+	le.mu.Unlock()
+
+	// Replicate renew generation updates (when cluster version >= 3.8) or clear
+	// remainingTTL (on older clusters) before refreshing the local expiry.
+	if clearRemainingTTL {
 		if err := le.cp(context.Background(), &pb.LeaseCheckpointRequest{
 			Checkpoints: []*pb.LeaseCheckpoint{{
 				ID:              int64(l.ID),
@@ -457,9 +495,11 @@ func (le *lessor) Renew(id LeaseID) (int64, error) {
 		le.mu.Unlock()
 		return -1, ErrLeaseNotFound
 	}
-	if hasCheckpointer {
-		// In mixed-version clusters an old applier may ignore RenewGeneration.
-		// Keep the leader-side lease state monotonic after a successful renew.
+	renewed = true
+	if l.renewingCount > 0 {
+		l.renewingCount--
+	}
+	if hasCheckpointer && useRenewGen {
 		if renewGeneration > l.checkpointGeneration {
 			l.checkpointGeneration = renewGeneration
 		}
@@ -809,6 +849,10 @@ func (le *lessor) findDueScheduledCheckpoints(checkpointLimit int) []*pb.LeaseCh
 		if !now.Before(l.expiry) {
 			continue
 		}
+		if l.renewingCount > 0 {
+			le.scheduleCheckpointIfNeeded(l)
+			continue
+		}
 		remainingTTL := int64(math.Ceil(l.expiry.Sub(now).Seconds()))
 		if remainingTTL >= l.ttl {
 			continue
@@ -819,10 +863,14 @@ func (le *lessor) findDueScheduledCheckpoints(checkpointLimit int) []*pb.LeaseCh
 				zap.Int64("remainingTTL", remainingTTL),
 			)
 		}
+		var renewGen int64
+		if le.shouldUseRenewGeneration() {
+			renewGen = l.checkpointGeneration
+		}
 		cps = append(cps, &pb.LeaseCheckpoint{
 			ID:              int64(lt.id),
 			Remaining_TTL:   remainingTTL,
-			RenewGeneration: l.checkpointGeneration,
+			RenewGeneration: renewGen,
 		})
 	}
 	return cps

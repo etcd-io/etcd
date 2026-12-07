@@ -30,6 +30,9 @@ type Lease struct {
 	remainingTTL int64 // remaining time to live in seconds, if zero valued it is considered unset and the full ttl should be used
 	// checkpointGeneration is the last renew generation observed through checkpoint apply.
 	checkpointGeneration int64
+	// renewingCount tracks in-flight Renew calls so findDueScheduledCheckpoints
+	// does not sample expiry before Renew refreshes it.
+	renewingCount int
 	// expiryMu protects concurrent accesses to expiry
 	expiryMu sync.RWMutex
 	// expiry is time when lease should expire. no expiration when expiry.IsZero() is true
