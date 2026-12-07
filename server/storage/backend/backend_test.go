@@ -17,6 +17,7 @@ package backend_test
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -348,4 +349,39 @@ func TestBackendWritebackForEach(t *testing.T) {
 	if seq != partialSeq {
 		t.Fatalf("expected %q, got %q", seq, partialSeq)
 	}
+}
+
+// TestBackendDefragSyncsDirAfterRename verifies that Defrag syncs the database
+// directory once the defragmented copy has been renamed over the live db, so
+// the rename survives a crash.
+func TestBackendDefragSyncsDirAfterRename(t *testing.T) {
+	b, dbPath := betesting.NewDefaultTmpBackend(t)
+	defer betesting.Close(t, b)
+
+	tx := b.BatchTx()
+	tx.Lock()
+	tx.UnsafeCreateBucket(schema.Test)
+	tx.UnsafePut(schema.Test, []byte("foo"), []byte("bar"))
+	tx.Unlock()
+	b.ForceCommit()
+
+	var (
+		calls    int
+		gotDir   string
+		tmpFiles []string
+	)
+	backend.SetFsyncDirForTest(b, func(dir string) error {
+		calls++
+		gotDir = dir
+		var err error
+		tmpFiles, err = filepath.Glob(filepath.Join(dir, "db.tmp.*"))
+		require.NoError(t, err)
+		return nil
+	})
+
+	require.NoError(t, b.Defrag())
+
+	require.Equal(t, 1, calls)
+	require.Equal(t, filepath.Dir(dbPath), gotDir)
+	require.Emptyf(t, tmpFiles, "directory synced before the defragmented db was renamed into place")
 }
