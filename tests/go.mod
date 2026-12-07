@@ -30,7 +30,7 @@ require (
 	github.com/spf13/cobra v1.1.3
 	github.com/spf13/pflag v1.0.5
 	github.com/stretchr/testify v1.12.1
-	go.etcd.io/bbolt v1.3.12
+	go.etcd.io/bbolt v1.3.13
 	go.etcd.io/etcd/api/v3 v3.5.36
 	go.etcd.io/etcd/client/pkg/v3 v3.5.36
 	go.etcd.io/etcd/client/v2 v2.305.36
