@@ -121,3 +121,109 @@ func computeFileHash(filePath string) (string, error) {
 	}
 	return string(h.Sum(nil)), nil
 }
+
+func TestMkGteRange(t *testing.T) {
+	tests := []struct {
+		name     string
+		rangeEnd []byte
+		want     []byte
+		wantNil  bool
+	}{
+		{name: "nil is a single key", rangeEnd: nil, wantNil: true},
+		{name: "empty non-nil is a single key", rangeEnd: []byte{}, wantNil: true},
+		{name: "zero byte is a >= range", rangeEnd: []byte{0}, want: []byte{}},
+		{name: "regular range end is unchanged", rangeEnd: []byte("zoo"), want: []byte("zoo")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := mkGteRange(tt.rangeEnd)
+			if tt.wantNil {
+				require.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestEmptyRangeEndIsSingleKey ensures that a zero-length but non-nil range end
+// is treated as a single key, the same as a nil range end, instead of being
+// served as an open-ended range. A hand-crafted request can carry such a value
+// on branches whose protobuf decoder keeps a present-but-empty field as []byte{},
+// and an in-process caller can pass one on any branch.
+func TestEmptyRangeEndIsSingleKey(t *testing.T) {
+	b, _ := betesting.NewDefaultTmpBackend(t)
+	defer betesting.Close(t, b)
+	s := mvcc.New(zap.NewExample(), b, &lease.FakeLessor{}, mvcc.StoreConfig{})
+	defer s.Close()
+
+	// setup minimal server to get access to applier
+	srv := &EtcdServer{lgMu: new(sync.RWMutex), lg: zap.NewExample(), r: *newRaftNode(raftNodeConfig{lg: zap.NewExample(), Node: newNodeRecorder()})}
+	srv.kv = s
+	srv.be = b
+	a := srv.newApplierV3Backend()
+
+	// each key's value is its own name so a Compare can tell a single key
+	// from a range
+	for _, k := range []string{"foo", "goo", "zoo"} {
+		s.Put([]byte(k), []byte(k), lease.NoLease)
+	}
+	ctx := context.TODO()
+
+	t.Run("Range", func(t *testing.T) {
+		resp, err := a.Range(ctx, nil, &pb.RangeRequest{Key: []byte("foo"), RangeEnd: []byte{}})
+		require.NoError(t, err)
+		require.Len(t, resp.Kvs, 1)
+		require.Equal(t, "foo", string(resp.Kvs[0].Key))
+	})
+
+	t.Run("Txn", func(t *testing.T) {
+		req := &pb.TxnRequest{
+			Success: []*pb.RequestOp{
+				{
+					Request: &pb.RequestOp_RequestRange{
+						RequestRange: &pb.RangeRequest{Key: []byte("foo"), RangeEnd: []byte{}},
+					},
+				},
+			},
+		}
+		resp, _, err := a.Txn(ctx, req)
+		require.NoError(t, err)
+		require.Len(t, resp.Responses, 1)
+		kvs := resp.Responses[0].GetResponseRange().Kvs
+		require.Len(t, kvs, 1)
+		require.Equal(t, "foo", string(kvs[0].Key))
+	})
+
+	t.Run("Compare", func(t *testing.T) {
+		// "foo" == "foo" holds for a single key. If the empty range end were
+		// served as an open-ended range, "goo" and "zoo" would be compared
+		// too and the comparison would fail.
+		req := &pb.TxnRequest{
+			Compare: []*pb.Compare{
+				{
+					Key:         []byte("foo"),
+					RangeEnd:    []byte{},
+					Target:      pb.Compare_VALUE,
+					Result:      pb.Compare_EQUAL,
+					TargetUnion: &pb.Compare_Value{Value: []byte("foo")},
+				},
+			},
+		}
+		resp, _, err := a.Txn(ctx, req)
+		require.NoError(t, err)
+		require.True(t, resp.Succeeded)
+	})
+
+	// Keep this last: it deletes "foo".
+	t.Run("DeleteRange", func(t *testing.T) {
+		resp, err := a.DeleteRange(nil, &pb.DeleteRangeRequest{Key: []byte("foo"), RangeEnd: []byte{}})
+		require.NoError(t, err)
+		require.Equal(t, int64(1), resp.Deleted)
+
+		rresp, err := a.Range(ctx, nil, &pb.RangeRequest{Key: []byte("goo"), RangeEnd: []byte("zzz")})
+		require.NoError(t, err)
+		require.Len(t, rresp.Kvs, 2)
+	})
+}
