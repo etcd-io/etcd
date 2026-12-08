@@ -24,6 +24,7 @@ Previous change logs can be found at [CHANGELOG-3.7](https://github.com/etcd-io/
 
 - Move the systemd journal log writer (`logutil.NewJournalWriter`) from `client/pkg/v3` into `server/embed`, so the client packages no longer depend on `github.com/coreos/go-systemd/v22`.
 - Compile binaries using [go 1.26.5](https://github.com/etcd-io/etcd/pull/22062).
+- [Bump bbolt to v1.5.1](https://github.com/etcd-io/etcd/pull/23053).
 
 ### Deprecations
 
