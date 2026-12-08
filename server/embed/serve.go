@@ -486,7 +486,23 @@ func (ac *accessController) ServeHTTP(rw http.ResponseWriter, req *http.Request)
 		return
 	}
 
+	limitGatewayBody(rw, req, ac.s.Cfg.MaxRequestBytesWithOverhead())
+
 	ac.mux.ServeHTTP(rw, req)
+}
+
+// limitGatewayBody bounds the HTTP body of gRPC-gateway requests before the
+// gateway reads and unmarshals it. The gRPC transport rejects oversized
+// messages only after that point, so without this limit an unauthenticated
+// client can force an arbitrarily large allocation by posting a huge JSON
+// document to /v3/*. JSON base64 expands bytes by 4/3; leave headroom for that
+// and for JSON framing.
+func limitGatewayBody(rw http.ResponseWriter, req *http.Request, maxBytes uint) {
+	if req.Body == nil || !strings.HasPrefix(req.URL.Path, "/v3/") {
+		return
+	}
+	limit := int64(maxBytes)
+	req.Body = http.MaxBytesReader(rw, req.Body, limit+limit/2)
 }
 
 // addCORSHeader adds the correct cors headers given an origin
