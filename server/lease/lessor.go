@@ -376,6 +376,8 @@ func (le *lessor) Checkpoint(id LeaseID, remainingTTL int64, renewGeneration int
 				return nil
 			}
 			l.checkpointGeneration = renewGeneration
+		} else {
+			l.checkpointGeneration = 0
 		}
 		// when checkpointing, we only update the remainingTTL, Promote is responsible for applying this to lease expiry
 		l.remainingTTL = remainingTTL
@@ -454,20 +456,21 @@ func (le *lessor) Renew(id LeaseID) (int64, error) {
 		le.mu.Unlock()
 		return -1, ErrLeaseNotFound
 	}
+	origLease := l
 	hasCheckpointer := le.cp != nil
 	useRenewGen := le.shouldUseRenewGeneration()
-	clearRemainingTTL := hasCheckpointer && (useRenewGen || l.remainingTTL > 0)
+	clearRemainingTTL := hasCheckpointer && (useRenewGen || origLease.remainingTTL > 0)
 	var renewGeneration int64
 	if useRenewGen {
-		renewGeneration = l.checkpointGeneration + 1
+		renewGeneration = origLease.checkpointGeneration + 1
 	}
-	l.renewingCount++
+	origLease.renewingCount++
 	renewed := false
 	defer func() {
 		if !renewed {
 			le.mu.Lock()
-			if leaseObj := le.leaseMap[id]; leaseObj != nil && leaseObj.renewingCount > 0 {
-				leaseObj.renewingCount--
+			if origLease.renewingCount > 0 {
+				origLease.renewingCount--
 			}
 			le.mu.Unlock()
 		}
@@ -479,7 +482,7 @@ func (le *lessor) Renew(id LeaseID) (int64, error) {
 	if clearRemainingTTL {
 		if err := le.cp(context.Background(), &pb.LeaseCheckpointRequest{
 			Checkpoints: []*pb.LeaseCheckpoint{{
-				ID:              int64(l.ID),
+				ID:              int64(origLease.ID),
 				Remaining_TTL:   0,
 				RenewGeneration: renewGeneration,
 			}},
@@ -489,29 +492,28 @@ func (le *lessor) Renew(id LeaseID) (int64, error) {
 	}
 
 	le.mu.Lock()
-	// Re-check in case the lease was revoked immediately after the previous check
-	l = le.leaseMap[id]
-	if l == nil {
+	// Re-check that the same lease instance is still registered (not revoked or replaced).
+	if le.leaseMap[id] != origLease {
 		le.mu.Unlock()
 		return -1, ErrLeaseNotFound
 	}
 	renewed = true
-	if l.renewingCount > 0 {
-		l.renewingCount--
+	if origLease.renewingCount > 0 {
+		origLease.renewingCount--
 	}
 	if hasCheckpointer && useRenewGen {
-		if renewGeneration > l.checkpointGeneration {
-			l.checkpointGeneration = renewGeneration
+		if renewGeneration > origLease.checkpointGeneration {
+			origLease.checkpointGeneration = renewGeneration
 		}
-		l.remainingTTL = 0
+		origLease.remainingTTL = 0
 	}
-	l.refresh(0)
-	item := &LeaseWithTime{id: l.ID, time: l.expiry}
+	origLease.refresh(0)
+	item := &LeaseWithTime{id: origLease.ID, time: origLease.expiry}
 	le.leaseExpiredNotifier.RegisterOrUpdate(item)
 	le.mu.Unlock()
 
 	leaseRenewed.Inc()
-	return l.ttl, nil
+	return origLease.ttl, nil
 }
 
 func (le *lessor) Lookup(id LeaseID) *Lease {
@@ -747,6 +749,9 @@ func (le *lessor) checkpointScheduledLeases() {
 
 func (le *lessor) clearScheduledLeasesCheckpoints() {
 	le.leaseCheckpointHeap = make(LeaseQueue, 0)
+	for _, l := range le.leaseMap {
+		l.checkpointScheduled = false
+	}
 }
 
 func (le *lessor) clearLeaseExpiredNotifier() {
@@ -810,7 +815,7 @@ func (le *lessor) findExpiredLeases(limit int) []*Lease {
 }
 
 func (le *lessor) scheduleCheckpointIfNeeded(lease *Lease) {
-	if le.cp == nil {
+	if le.cp == nil || lease.checkpointScheduled {
 		return
 	}
 
@@ -821,6 +826,7 @@ func (le *lessor) scheduleCheckpointIfNeeded(lease *Lease) {
 				zap.Duration("intervalSeconds", le.checkpointInterval),
 			)
 		}
+		lease.checkpointScheduled = true
 		heap.Push(&le.leaseCheckpointHeap, &LeaseWithTime{
 			id:   lease.ID,
 			time: time.Now().Add(le.checkpointInterval),
@@ -846,6 +852,7 @@ func (le *lessor) findDueScheduledCheckpoints(checkpointLimit int) []*pb.LeaseCh
 		if l, ok = le.leaseMap[lt.id]; !ok {
 			continue
 		}
+		l.checkpointScheduled = false
 		if !now.Before(l.expiry) {
 			continue
 		}

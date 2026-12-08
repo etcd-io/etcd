@@ -402,8 +402,8 @@ func NewServer(cfg config.ServerConfig) (srv *EtcdServer, err error) {
 				return lease.ErrNotPrimary
 			}
 
-			_, err := srv.raftRequest(ctx, &pb.InternalRaftRequest{LeaseCheckpoint: cp})
-			return err
+			_, rerr := srv.raftRequest(ctx, &pb.InternalRaftRequest{LeaseCheckpoint: cp})
+			return rerr
 		})
 	}
 
