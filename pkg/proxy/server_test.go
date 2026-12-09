@@ -18,7 +18,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"log"
 	"math/rand"
@@ -31,10 +33,10 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/client/pkg/v3/transport"
-	"go.uber.org/zap/zaptest"
-
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest"
 )
 
 func TestServer_Unix_Insecure(t *testing.T)         { testServer(t, "unix", false, false) }
@@ -272,6 +274,130 @@ func TestServer_PauseTx(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("took too long to receive after unpause")
 	}
+}
+
+func setupTCPProxyConn(t *testing.T) (Server, net.Conn, net.Conn) {
+	t.Helper()
+	lg := zaptest.NewLogger(t)
+	ln := listen(t, "tcp", "127.0.0.1:0", transport.TLSInfo{})
+	t.Cleanup(func() { ln.Close() })
+	proxyLn := listen(t, "tcp", "127.0.0.1:0", transport.TLSInfo{})
+	srcAddr := proxyLn.Addr().String()
+	require.NoError(t, proxyLn.Close())
+
+	p := NewServer(ServerConfig{
+		Logger: lg,
+		From:   url.URL{Scheme: "tcp", Host: srcAddr},
+		To:     url.URL{Scheme: "tcp", Host: ln.Addr().String()},
+	})
+	waitForServer(t, p)
+	t.Cleanup(func() { p.Close() })
+
+	type acceptRes struct {
+		conn net.Conn
+		err  error
+	}
+	accepted := make(chan acceptRes, 1)
+	go func() {
+		c, err := ln.Accept()
+		accepted <- acceptRes{conn: c, err: err}
+	}()
+
+	client, err := net.Dial("tcp", srcAddr)
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Close() })
+
+	res := <-accepted
+	require.NoError(t, res.err)
+	target := res.conn
+	t.Cleanup(func() { target.Close() })
+
+	return p, client, target
+}
+
+func TestServer_PauseClose(t *testing.T) {
+	t.Run("delays close until unpaused", func(t *testing.T) {
+		p, client, target := setupTCPProxyConn(t)
+
+		// Establish both directions through the proxy.
+		_, err := client.Write([]byte("ping"))
+		require.NoError(t, err)
+		buf := make([]byte, 16)
+		n, err := target.Read(buf)
+		require.NoError(t, err)
+		require.Equal(t, "ping", string(buf[:n]))
+
+		_, err = target.Write([]byte("pong"))
+		require.NoError(t, err)
+		n, err = client.Read(buf)
+		require.NoError(t, err)
+		require.Equal(t, "pong", string(buf[:n]))
+
+		// Pause close and blackhole both directions; repeated PauseClose must be idempotent.
+		p.PauseClose()
+		p.PauseClose()
+		p.BlackholeTx()
+		p.BlackholeRx()
+
+		// Client closes its side; target side must remain open and able to write.
+		require.NoError(t, client.Close())
+
+		require.NoError(t, target.SetReadDeadline(time.Now().Add(150*time.Millisecond)))
+		_, err = target.Read(buf)
+		var netErr net.Error
+		require.ErrorAs(t, err, &netErr)
+		require.Truef(t, netErr.Timeout(), "expected read timeout while close is paused, got %v", err)
+
+		for range 5 {
+			_, err = target.Write([]byte("dropped"))
+			require.NoError(t, err)
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// Resuming close should propagate the close to target.
+		p.UnpauseClose()
+
+		require.NoError(t, target.SetReadDeadline(time.Now().Add(2*time.Second)))
+		_, err = target.Read(buf)
+		require.Error(t, err)
+		require.Truef(t, errors.Is(err, io.EOF) || strings.Contains(err.Error(), "connection reset by peer"),
+			"expected EOF or reset after UnpauseClose, got %v", err)
+
+		p.UnblackholeTx()
+		p.UnblackholeRx()
+
+		select {
+		case proxyErr := <-p.Error():
+			t.Fatalf("unexpected proxy error: %v", proxyErr)
+		default:
+		}
+	})
+
+	t.Run("server close unblocks paused close", func(t *testing.T) {
+		p, client, target := setupTCPProxyConn(t)
+
+		_, err := client.Write([]byte("x"))
+		require.NoError(t, err)
+		buf := make([]byte, 8)
+		_, err = target.Read(buf)
+		require.NoError(t, err)
+
+		p.PauseClose()
+		p.BlackholeRx()
+		require.NoError(t, client.Close())
+		time.Sleep(50 * time.Millisecond)
+
+		closed := make(chan error, 1)
+		go func() {
+			closed <- p.Close()
+		}()
+		select {
+		case err = <-closed:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("proxy.Close() hung while PauseClose was active")
+		}
+	})
 }
 
 func TestServer_ModifyTx_corrupt(t *testing.T) {
@@ -666,4 +792,14 @@ func receive(t *testing.T, ln net.Listener) (data []byte) {
 		}
 	}
 	return buf.Bytes()
+}
+
+// Waits until a proxy is ready to serve.
+// Aborts test on proxy start-up error.
+func waitForServer(t *testing.T, s Server) {
+	select {
+	case <-s.Ready():
+	case err := <-s.Error():
+		t.Fatal(err)
+	}
 }

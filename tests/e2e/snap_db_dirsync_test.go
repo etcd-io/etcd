@@ -83,9 +83,13 @@ func driveTrafficUntilSnapshot(t *testing.T, epc *e2e.EtcdProcessCluster, member
 
 	proxy := member.PeerProxy()
 	require.NotNil(t, proxy)
+	// PauseClose keeps the member's streamWriters open after peers time out and close their
+	// streamReaders, preventing the member from falling back to pipeline requests.
+	proxy.PauseClose()
 	proxy.BlackholeTx()
 	proxy.BlackholeRx()
 	defer func() {
+		proxy.UnpauseClose()
 		proxy.UnblackholeTx()
 		proxy.UnblackholeRx()
 	}()
