@@ -114,7 +114,7 @@ func TestTracing(t *testing.T) {
 				return err
 			},
 			wantSpan: &v1.Span{
-				Name: "txn",
+				Name: "transaction",
 				Attributes: []*commonv1.KeyValue{
 					{
 						Key:   "compare_first_key",

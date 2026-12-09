@@ -310,7 +310,7 @@ func (s *EtcdServer) DeleteRange(ctx context.Context, r *pb.DeleteRangeRequest) 
 func (s *EtcdServer) Txn(ctx context.Context, r *pb.TxnRequest) (*pb.TxnResponse, error) {
 	readOnly := txn.IsTxnReadonly(r)
 
-	ctx, trace := traceutil.EnsureTrace(ctx, s.Logger(), "txn",
+	ctx, trace := traceutil.EnsureTrace(ctx, s.Logger(), "transaction",
 		traceutil.Field{Key: "compare_first_key", Value: firstCompareKey(r.GetCompare())},
 		traceutil.Field{Key: "success_first_key", Value: firstOpKey(r.GetSuccess())},
 		traceutil.Field{Key: "success_first_type", Value: firstOpType(r.GetSuccess())},
