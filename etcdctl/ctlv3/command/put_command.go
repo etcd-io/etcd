@@ -80,14 +80,14 @@ func putCommandFunc(cmd *cobra.Command, args []string) {
 }
 
 func getPutOp(args []string) (string, string, []clientv3.OpOption) {
-	if len(args) == 0 {
+	if putIgnoreVal && len(args) != 1 {
+		cobrautl.ExitWithError(cobrautl.ExitBadArgs, fmt.Errorf("put command needs exactly 1 positional argument when --ignore-value is set"))
+	}
+	if len(args) == 0 || len(args) > 2 {
 		cobrautl.ExitWithError(cobrautl.ExitBadArgs, fmt.Errorf("put command needs 1 argument and input from stdin or 2 arguments"))
 	}
 
 	key := args[0]
-	if putIgnoreVal && len(args) > 1 {
-		cobrautl.ExitWithError(cobrautl.ExitBadArgs, fmt.Errorf("put command needs only 1 argument when 'ignore-value' is set"))
-	}
 
 	var value string
 	var err error
