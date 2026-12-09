@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"strconv"
 	"strings"
 	"time"
 
@@ -76,7 +77,7 @@ func fieldToAttribute(f Field) attribute.KeyValue {
 	case int64:
 		return attribute.Int64(f.Key, v)
 	case uint64:
-		return attribute.Int64(f.Key, int64(v))
+		return attribute.String(f.Key, strconv.FormatUint(v, 10))
 	case float64:
 		return attribute.Float64(f.Key, v)
 	case []string:

@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -414,7 +415,7 @@ func TestOpenTelemetryBridge(t *testing.T) {
 		Field{Key: "bool_key", Value: true},
 		Field{Key: "int_key", Value: 42},
 		Field{Key: "int64_key", Value: int64(64)},
-		Field{Key: "uint64_key", Value: uint64(128)},
+		Field{Key: "uint64_key", Value: uint64(math.MaxUint64)},
 		Field{Key: "float64_key", Value: 3.14},
 		Field{Key: "slice_key", Value: []string{"a", "b"}},
 		Field{Key: "other_key", Value: struct{ X int }{X: 7}},
@@ -432,7 +433,7 @@ func TestOpenTelemetryBridge(t *testing.T) {
 		attribute.Bool("bool_key", true),
 		attribute.Int("int_key", 42),
 		attribute.Int64("int64_key", 64),
-		attribute.Int64("uint64_key", 128),
+		attribute.String("uint64_key", "18446744073709551615"),
 		attribute.Float64("float64_key", 3.14),
 		attribute.StringSlice("slice_key", []string{"a", "b"}),
 		attribute.String("other_key", "{7}"),
