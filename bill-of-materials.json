@@ -63,7 +63,7 @@
 		]
 	},
 	{
-		"project": "github.com/cenkalti/backoff/v5",
+		"project": "github.com/cenkalti/backoff/v7",
 		"licenses": [
 			{
 				"type": "MIT License",
