@@ -155,7 +155,7 @@ func (s *EtcdServer) RangeStream(r *pb.RangeRequest, rs pb.KV_RangeStreamServer)
 		traceutil.Field{Key: "limit", Value: r.GetLimit()},
 		traceutil.Field{Key: "count_only", Value: r.GetCountOnly()},
 	)
-	defer trace.LogIfLong(traceThreshold)
+	defer trace.End()
 
 	if !r.Serializable {
 		err := s.read.LinearizableReadNotify(ctx)
