@@ -84,6 +84,37 @@ tests:
               summary: etcd cluster members are down.
   - interval: 1m
     input_series:
+      - series: up{job="etcd",endpoint="test",instance="10.10.10.0"}
+        values: 1+0x29
+      - series: up{job="etcd",endpoint="test",instance="10.10.10.1"}
+        values: 1+0x29
+      - series: etcd_network_peer_sent_failures_total{To="member-1",job="etcd",endpoint="test",instance="10.10.10.0"}
+        values: 0 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: etcdMembersDown
+      - eval_time: 23m
+        alertname: etcdMembersDown
+        exp_alerts:
+          - exp_labels:
+              job: etcd
+              severity: warning
+            exp_annotations:
+              description: 'etcd cluster "etcd": members are down (1).'
+              summary: etcd cluster members are down.
+  - interval: 1m
+    input_series:
+      - series: up{job="etcd",endpoint="test",instance="10.10.10.0"}
+        values: 1+0x29
+      - series: up{job="etcd",endpoint="test",instance="10.10.10.1"}
+        values: 1+0x29
+      - series: etcd_network_peer_sent_failures_total{To="member-1",job="etcd",endpoint="test",instance="10.10.10.0"}
+        values: 0+0.5x29
+    alert_rule_test:
+      - eval_time: 23m
+        alertname: etcdMembersDown
+  - interval: 1m
+    input_series:
       - series: etcd_server_leader_changes_seen_total{job="etcd",instance="10.10.10.0"}
         values: 0 2 0 2 0 0 0 0 0 0 0 0 0 0 0 0
       - series: etcd_server_leader_changes_seen_total{job="etcd",instance="10.10.10.1"}
