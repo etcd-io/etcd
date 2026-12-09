@@ -15,6 +15,7 @@
 package auth
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"testing"
@@ -289,6 +290,41 @@ func TestJWTInfoPreservesLargeRevision(t *testing.T) {
 	info, ok := provider.info(t.Context(), token, 0)
 	require.True(t, ok)
 	require.Equal(t, revision, info.Revision)
+}
+
+// TestJWTInfoRejectsInvalidRevision verifies that revisions which cannot be
+// represented as a uint64 are rejected instead of being truncated or wrapped.
+func TestJWTInfoRejectsInvalidRevision(t *testing.T) {
+	provider := &tokenJWT{
+		lg:         zap.NewNop(),
+		signMethod: jwt.SigningMethodHS256,
+		key:        []byte("test secret"),
+		ttl:        time.Minute,
+	}
+
+	testCases := []struct {
+		name     string
+		revision json.Number
+	}{
+		{name: "negative", revision: json.Number("-1")},
+		{name: "fractional", revision: json.Number("1.5")},
+		{name: "overflow", revision: json.Number("18446744073709551616")},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := jwt.MapClaims{
+				"username": "user",
+				"revision": tc.revision,
+			}
+			token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(provider.key)
+			require.NoError(t, err)
+
+			info, ok := provider.info(t.Context(), token, 0)
+			require.False(t, ok)
+			require.Nil(t, info)
+		})
+	}
 }
 
 // testJWTOpts is useful for passing to NewTokenProvider which requires a string.
