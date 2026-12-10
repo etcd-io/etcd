@@ -16,6 +16,7 @@ package e2e
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -24,6 +25,7 @@ import (
 
 	"go.etcd.io/etcd/api/v3/authpb"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/client/pkg/v3/transport"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/etcdctl/v3/ctlv3/command"
 	"go.etcd.io/etcd/pkg/v3/expect"
@@ -47,9 +49,18 @@ func NewEtcdctl(cfg ClientConfig, endpoints []string, opts ...config.ClientOptio
 	}
 
 	if !ctl.authConfig.Empty() {
+		var tlsConfig *tls.Config
+		if cfg.ConnectionType == ClientTLS && !cfg.AutoTLS {
+			var err error
+			tlsInfo := transport.TLSInfo{CertFile: CertPath, KeyFile: PrivateKeyPath, TrustedCAFile: CaPath}
+			if tlsConfig, err = tlsInfo.ClientConfig(); err != nil {
+				return nil, err
+			}
+		}
 		client, err := clientv3.New(clientv3.Config{
 			Endpoints:   ctl.endpoints,
 			DialTimeout: 5 * time.Second,
+			TLS:         tlsConfig,
 			Username:    ctl.authConfig.Username,
 			Password:    ctl.authConfig.Password,
 			Token:       ctl.authConfig.Token,

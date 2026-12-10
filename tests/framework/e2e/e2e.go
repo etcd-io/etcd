@@ -58,7 +58,11 @@ func (e e2eRunner) NewCluster(ctx context.Context, tb testing.TB, opts ...config
 		WithStrictReconfigCheck(cfg.StrictReconfigCheck),
 		WithAuthTokenOpts(cfg.AuthToken),
 		WithSnapshotCount(cfg.SnapshotCount),
+		WithClientCertAuthority(cfg.ClientCertAuth),
 	)
+	if cfg.ClientCertAuth && cfg.ClientTLS != config.ManualTLS {
+		tb.Fatalf("ClientCertAuth requires ClientTLS %q, got %q", config.ManualTLS, cfg.ClientTLS)
+	}
 
 	if ctx, ok := cfg.ClusterContext.(*ClusterContext); ok && ctx != nil {
 		e2eConfig.Version = ctx.Version
