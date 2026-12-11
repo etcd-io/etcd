@@ -34,3 +34,4 @@ go test -tags=e2e ./tests/common -run 'TestKVPut$'              # e2e test, run 
 
 - Comments explain "why", not "what". Do not add comments when the code itself is easily understood.
 - Follow the patterns in neighboring code, and use testify `require` in tests.
+- Run `make verify` to pass static analysis checks.
