@@ -54,6 +54,8 @@ func TestTLSArgsIncompleteCertificatePairs(t *testing.T) {
 }
 
 func TestEtcdServerProcessConfig(t *testing.T) {
+	tls13 := NewConfigTLS()
+	tls13.ServerConfig.TlsMinVersion = "TLS1.3"
 	v3_6_0 := semver.Version{Major: 3, Minor: 6, Patch: 0}
 	v3_7_0 := semver.Version{Major: 3, Minor: 7, Patch: 0}
 	tcs := []struct {
@@ -149,6 +151,13 @@ func TestEtcdServerProcessConfig(t *testing.T) {
 			config: NewConfig(WithMetricsURLScheme("http")),
 			expectArgsContain: []string{
 				"--listen-metrics-urls=http://localhost:2",
+			},
+		},
+		{
+			name:   "TLSMinVersion",
+			config: tls13,
+			expectArgsContain: []string{
+				"--tls-min-version=TLS1.3",
 			},
 		},
 		{
