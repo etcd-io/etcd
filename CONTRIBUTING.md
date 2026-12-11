@@ -5,6 +5,7 @@ This document outlines the basics of contributing to etcd.
 
 This is a rough outline of what a contributor's workflow looks like:
 * [Find something to work on](#Find-something-to-work-on)
+  * [Keep dependencies up to date and CI green](#keep-dependencies-up-to-date-and-ci-green)
   * [Check for flaky tests](#Check-for-flaky-tests)
 * [Set up development environment](#Set-up-development-environment)
 * [Implement your change](#Implement-your-change)
@@ -43,6 +44,21 @@ If any of the aforementioned labels don't have unassigned issues, please [contac
 [help wanted]: https://github.com/search?type=issues&q=org%3Aetcd-io+state%3Aopen++label%3A%22help+wanted%22
 [maintainers]: https://github.com/etcd-io/etcd/blob/main/OWNERS
 [priority/important]: https://github.com/search?type=issues&q=org%3Aetcd-io+state%3Aopen++label%3A%22priority%2Fimportant%22
+
+### Keep dependencies up to date and CI green
+
+Dependabot opens a batch of dependency bump PRs every week. It doesn't work well for a multi-module repository like etcd,
+so these PRs usually need human intervention before they can be merged. Please follow the
+[dependency management guide](./Documentation/contributor-guide/dependency_management.md); everyone is welcome to help.
+
+The workflows on `main` should always be green. A workflow, such as `pull-etcd-govulncheck`, may fail because of a CVE in a dependency
+that no weekly dependabot PR covers yet. In that case:
+
+1. [File an issue](https://github.com/etcd-io/etcd/issues/new/choose) to track it first.
+2. Bump the affected dependencies on `main` first, following the [dependency management guide](./Documentation/contributor-guide/dependency_management.md).
+3. If the stable releases are affected, backport the fix to them.
+
+For an example, see [#23104](https://github.com/etcd-io/etcd/pull/23104).
 
 ### Check for flaky tests
 
