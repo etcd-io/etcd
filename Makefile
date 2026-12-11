@@ -103,11 +103,11 @@ fuzz:
 verify: verify-bom verify-lint verify-dep verify-shellcheck verify-mod-tidy \
 	verify-shellws verify-proto-annotations verify-genproto verify-yamllint \
 	verify-markdown-marker verify-go-versions verify-gomodguard \
-	verify-go-workspace verify-grpc-experimental
+	verify-go-workspace verify-grpc-experimental verify-otel-semconv
 
 .PHONY: fix
 fix: fix-mod-tidy fix-dep fix-bom fix-lint fix-yamllint sync-toolchain-directive \
-	update-go-workspace fix-shell-ws
+	update-go-workspace fix-shell-ws fix-otel-semconv
 
 .PHONY: verify-bom
 verify-bom:
@@ -173,6 +173,10 @@ verify-markdown-marker:
 fix-yamllint:
 	./scripts/fix/yamllint.sh
 
+.PHONY: fix-otel-semconv
+fix-otel-semconv:
+	./scripts/fix/otel-semconv-version.sh
+
 .PHONY: run-govulncheck
 run-govulncheck:
 	PASSES="govuln" ./scripts/test.sh
@@ -225,6 +229,10 @@ verify-go-workspace:
 .PHONY: verify-grpc-experimental
 verify-grpc-experimental:
 	./scripts/verify/grpc_experimental.sh
+
+.PHONY: verify-otel-semconv
+verify-otel-semconv:
+	./scripts/verify/otel-semconv-version.sh
 
 .PHONY: sync-toolchain-directive
 sync-toolchain-directive:
