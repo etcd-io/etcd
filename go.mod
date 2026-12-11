@@ -2,7 +2,7 @@ module go.etcd.io/etcd/v3
 
 go 1.26.0
 
-toolchain go1.26.12
+toolchain go1.27.5
 
 replace (
 	go.etcd.io/etcd/api/v3 => ./api
