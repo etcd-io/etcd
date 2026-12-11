@@ -32,6 +32,7 @@ import (
 	"go.etcd.io/etcd/pkg/v3/stringutil"
 	"go.etcd.io/etcd/tests/v3/robustness/client"
 	"go.etcd.io/etcd/tests/v3/robustness/identity"
+	"go.etcd.io/etcd/tests/v3/robustness/model"
 	"go.etcd.io/etcd/tests/v3/robustness/random"
 )
 
@@ -279,6 +280,16 @@ func (t kubernetesTraffic) generateKey() string {
 }
 
 func (t kubernetesTraffic) RunCompactLoop(ctx context.Context, c *client.RecordingClient, param RunCompactLoopParam) {
+	// The apiserver compactor also runs a watch loop on compact_rev_key, using the same client:
+	// https://github.com/kubernetes/kubernetes/blob/d590cbd3229b45ba5a18951724a32071a65e8f6c/staging/src/k8s.io/apiserver/pkg/storage/etcd3/compact.go#L98-L104
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runCompactRevKeyWatchLoop(ctx, c, param.Finish)
+	}()
+	defer wg.Wait()
+
 	// Based on https://github.com/kubernetes/apiserver/blob/7dd4904f1896e11244ba3c5a59797697709de6b6/pkg/storage/etcd3/compact.go#L112-L127
 	var compactTime int64
 	var rev int64
@@ -330,6 +341,62 @@ func compact(ctx context.Context, client *client.RecordingClient, t, rev int64) 
 		return curTime, curRev, err
 	}
 	return curTime, curRev, nil
+}
+
+// runCompactRevKeyWatchLoop follows compact_rev_key to learn about compactions,
+// like the apiserver compactor does by default since Kubernetes 1.34 (ListFromCacheSnapshot).
+// Based on https://github.com/kubernetes/kubernetes/blob/d590cbd3229b45ba5a18951724a32071a65e8f6c/staging/src/k8s.io/apiserver/pkg/storage/etcd3/compact.go#L255-L279
+func runCompactRevKeyWatchLoop(ctx context.Context, c *client.RecordingClient, finish <-chan struct{}) {
+	for {
+		select {
+		case <-time.After(time.Second):
+		case <-ctx.Done():
+			return
+		case <-finish:
+			return
+		}
+		watchCompactRevKey(ctx, c, finish)
+	}
+}
+
+func watchCompactRevKey(ctx context.Context, c *client.RecordingClient, finish <-chan struct{}) {
+	getCtx, getCancel := context.WithTimeout(ctx, RequestTimeout)
+	defer getCancel()
+	resp, err := c.Get(getCtx, compactRevKey)
+	if err != nil {
+		return
+	}
+
+	// Unlike resource watches, the compactor does not require a leader.
+	watchCtx, watchCancel := context.WithCancel(ctx)
+	defer watchCancel()
+	r := compactRevKeyWatchRequest(resp.Header.Revision)
+	w := c.Watch(watchCtx, r.Key, r.Revision, r.WithPrefix, r.WithProgressNotify, r.WithPrevKV)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-finish:
+			return
+		case _, ok := <-w:
+			if !ok {
+				return
+			}
+		}
+	}
+}
+
+// compactRevKeyWatchRequest returns the watch the apiserver compactor opens on
+// compact_rev_key: a single key, from the revision of the preceding Get, without
+// PrevKV or ProgressNotify.
+func compactRevKeyWatchRequest(rev int64) model.WatchRequest {
+	return model.WatchRequest{
+		Key:                compactRevKey,
+		Revision:           rev,
+		WithPrefix:         false,
+		WithProgressNotify: false,
+		WithPrevKV:         false,
+	}
 }
 
 type KubernetesRequestType string
