@@ -209,7 +209,9 @@ func (s *EtcdServer) rangeStream(ctx context.Context, r *pb.RangeRequest, rs pb.
 	}
 
 	totalLimit := r.Limit
-	if totalLimit == 0 {
+	// Range treats a zero or negative limit as no limit; do the same here so
+	// the response is still split into chunks.
+	if totalLimit <= 0 {
 		totalLimit = math.MaxInt64
 	}
 	r.Limit = initialStreamChunkLimit
