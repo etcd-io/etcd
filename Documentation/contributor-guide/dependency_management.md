@@ -8,6 +8,7 @@
   - [Steps to bump a dependency](#steps-to-bump-a-dependency)
     - [Alternative: Using the update_dep.sh script](#alternative-using-the-update_depsh-script)
   - [Indirect dependencies](#indirect-dependencies)
+  - [Fixing CVEs that break the workflows](#fixing-cves-that-break-the-workflows)
   - [Known incompatible dependency updates](#known-incompatible-dependency-updates)
     - [arduino/setup-protoc](#arduinosetup-protoc)
   - [Rotation worksheet](#rotation-worksheet)
@@ -69,7 +70,7 @@ git add .
 git commit --signoff -m "dependency: bump github.com/spf13/cobra from 1.6.1 to 1.7.0"
 ```
 
-Please close the related PRs which were automatically opened by dependabot. 
+Please close the related PRs which were automatically opened by dependabot.
 
 When you bump multiple dependencies in one PR, it's recommended to create a separate commit for each dependency. But it isn't a must; for example,
 you can get all dependencies bumping for the module `go.etcd.io/etcd/tools/v3` included in one commit.
@@ -129,6 +130,18 @@ For mixed cases, in which some modules directly while others indirectly depend o
 
 We should try to follow the first way, and temporarily fall back to the second one if we run into any issue on the first way. Eventually we
 should fix the issue and ensure all modules depend on the same version of the dependency.
+
+### Fixing CVEs that break the workflows
+
+The workflows on the main branch must stay green. A workflow (for example `pull-etcd-govulncheck`) may fail because of a CVE
+in a dependency which isn't covered by the weekly dependabot PRs yet. In that case, we may need to bump the affected dependencies
+without waiting for dependabot,
+
+1. Raise an issue to track it first.
+2. Fix it on the main branch first, following the steps in [Steps to bump a dependency](#steps-to-bump-a-dependency) for all the affected modules.
+3. If the stable branches are affected, backport the fix to them. See [Stable branches](#stable-branches).
+
+For an example, see [Bump `golang.org/x/net` to v0.65.0 and `golang.org/x/image` to v0.49.0](https://github.com/etcd-io/etcd/pull/23107).
 
 ### Known incompatible dependency updates
 
