@@ -225,7 +225,7 @@ func (wg *watcherGroup) delete(wa *watcher) bool {
 // choose selects watchers from the watcher group to update
 func (wg *watcherGroup) choose(maxWatchers int, curRev, compactRev int64) (*watcherGroup, int64) {
 	if len(wg.watchers) < maxWatchers {
-		return wg, wg.chooseAll(curRev, compactRev)
+		return wg, wg.chooseAll(curRev, compactRev, nil)
 	}
 	ret := newWatcherGroup()
 	for w := range wg.watchers {
@@ -235,10 +235,10 @@ func (wg *watcherGroup) choose(maxWatchers int, curRev, compactRev int64) (*watc
 		maxWatchers--
 		ret.add(w)
 	}
-	return &ret, ret.chooseAll(curRev, compactRev)
+	return &ret, ret.chooseAll(curRev, compactRev, wg)
 }
 
-func (wg *watcherGroup) chooseAll(curRev, compactRev int64) int64 {
+func (wg *watcherGroup) chooseAll(curRev, compactRev int64, source *watcherGroup) int64 {
 	minRev := int64(math.MaxInt64)
 	for w := range wg.watchers {
 		if w.minRev > curRev {
@@ -257,6 +257,9 @@ func (wg *watcherGroup) chooseAll(curRev, compactRev int64) int64 {
 			case w.ch <- WatchResponse{WatchID: w.id, CompactRevision: compactRev}:
 				w.compacted = true
 				wg.delete(w)
+				if source != nil {
+					source.delete(w)
+				}
 			default:
 				// retry next time
 			}
