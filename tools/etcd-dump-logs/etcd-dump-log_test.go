@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -83,12 +84,25 @@ func TestEtcdDumpLogEntryType(t *testing.T) {
 			expected, err := os.ReadFile(path.Join(binDir, argtest.fileExpected))
 			require.NoError(t, err)
 
-			assert.Equal(t, string(expected), string(actual))
+			want := normalizeProtoTextSpaces(string(expected))
+			got := normalizeProtoTextSpaces(string(actual))
+			assert.Equal(t, want, got)
 			// The output files contains a lot of trailing whitespaces... difficult to diagnose without printing them explicitly.
 			// TODO(ptabor): Get rid of the whitespaces both in code and the test-files.
-			assert.Equal(t, strings.ReplaceAll(string(expected), " ", "_"), strings.ReplaceAll(string(actual), " ", "_"))
+			assert.Equal(t, strings.ReplaceAll(want, " ", "_"), strings.ReplaceAll(got, " ", "_"))
 		})
 	}
+}
+
+// protoTextExtraSpace matches the extra space that google.golang.org/protobuf
+// randomly adds between fields in its text output, so that callers do not rely
+// on it being stable. The choice is fixed per binary, so the expected outputs
+// are stored with single spaces and both sides are normalized before comparing.
+// See https://github.com/protocolbuffers/protobuf-go/blob/v1.36.11/internal/encoding/text/encode.go#L229-L232.
+var protoTextExtraSpace = regexp.MustCompile(`(\S)  `)
+
+func normalizeProtoTextSpaces(s string) string {
+	return protoTextExtraSpace.ReplaceAllString(s, "$1 ")
 }
 
 func mustCreateWALLog(t *testing.T, path string) {
@@ -226,7 +240,7 @@ func appendNormalIRREnts(ents *[]*raftpb.Entry) {
 	for i, irr := range irrs {
 		var currentry raftpb.Entry
 		currentry.Term = new(uint64(i + 4))
-		currentry.Index = new(uint64(i + 10))
+		currentry.Index = new(uint64(i + 5))
 		// Type is left unset: EntryNormal is the zero value, so raft never sets it
 		// and normal entries read back from a real WAL have a nil Type.
 		currentry.Data = pbutil.MustMarshalMessage(irr)
@@ -237,7 +251,7 @@ func appendNormalIRREnts(ents *[]*raftpb.Entry) {
 func appendUnknownNormalEnts(ents *[]*raftpb.Entry) {
 	var currentry raftpb.Entry
 	currentry.Term = new(uint64(27))
-	currentry.Index = new(uint64(34))
+	currentry.Index = new(uint64(29))
 	// Type is left unset, as for every normal entry written by raft.
 	currentry.Data = []byte("?")
 	*ents = append(*ents, &currentry)
