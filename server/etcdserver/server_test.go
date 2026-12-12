@@ -713,6 +713,10 @@ func TestSnapshotOrdering(t *testing.T) {
 
 	s.kv = mvcc.New(lg, be, &lease.FakeLessor{}, mvcc.StoreConfig{})
 	s.be = be
+	// applySnapshot now verifies the restored snapshot against peers
+	// (issue #22928); the cluster has no members here, so the check hashes
+	// the restored store and finds no peers to disagree with.
+	s.corruptionChecker = newCorruptionChecker(lg, s, s.kv.HashStorage())
 
 	s.start()
 	defer s.Stop()
@@ -753,6 +757,124 @@ func TestSnapshotOrdering(t *testing.T) {
 
 	if ac := <-p.Chan(); ac.Name != "Release" {
 		t.Fatalf("expected Release, got %+v", ac)
+	}
+}
+
+// TestApplySnapshotCorruptionCheck verifies the issue #22928 repair: applying
+// a received Raft database snapshot must verify the restored MVCC hash with
+// peers, and a confirmed mismatch must fail closed - the adopted db is
+// quarantined so a restart cannot silently re-adopt it, and applySnapshot
+// panics like other unrecoverable apply errors. A passing check must complete
+// the apply and leave the db in place.
+func TestApplySnapshotCorruptionCheck(t *testing.T) {
+	// Ignore the snapshot index verification in unit test, because
+	// it doesn't follow the e2e applying logic.
+	revertFunc := verify.DisableVerifications()
+	defer revertFunc()
+
+	for _, tc := range []struct {
+		name        string
+		checkErr    error
+		expectPanic bool
+	}{
+		{name: "snapshot hash matches peers", checkErr: nil},
+		{name: "snapshot hash diverges from peers", checkErr: fmt.Errorf("member found data inconsistency with peers"), expectPanic: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lg := zaptest.NewLogger(t)
+			n := newNopReadyNode()
+			cl := membership.NewCluster(lg)
+			be, _ := betesting.NewDefaultTmpBackend(t)
+			cl.SetBackend(schema.NewMembershipBackend(lg, be))
+
+			testdir := t.TempDir()
+			snapdir := filepath.Join(testdir, "member", "snap")
+			if err := os.MkdirAll(snapdir, 0o755); err != nil {
+				t.Fatalf("couldn't make snap dir (%v)", err)
+			}
+
+			rs := raft.NewMemoryStorage()
+			tr, snapDoneC := newSnapTransporter(lg, snapdir)
+			r := newRaftNode(raftNodeConfig{
+				lg:          lg,
+				isIDRemoved: func(id uint64) bool { return cl.IsIDRemoved(types.ID(id)) },
+				Node:        n,
+				transport:   tr,
+				storage:     mockstorage.NewStorageRecorder(testdir),
+				raftStorage: rs,
+			})
+			ci := cindex.NewConsistentIndex(be)
+			cfg := config.ServerConfig{
+				Logger:                 lg,
+				DataDir:                testdir,
+				SnapshotCatchUpEntries: DefaultSnapshotCatchUpEntries,
+				ServerFeatureGate:      features.NewDefaultServerFeatureGate("test", lg),
+			}
+
+			s := &EtcdServer{
+				lgMu:         new(sync.RWMutex),
+				lg:           lg,
+				Cfg:          cfg,
+				r:            *r,
+				snapshotter:  snap.New(lg, snapdir),
+				cluster:      cl,
+				consistIndex: ci,
+				beHooks:      serverstorage.NewBackendHooks(lg, ci),
+			}
+
+			s.kv = mvcc.New(lg, be, &lease.FakeLessor{}, mvcc.StoreConfig{})
+			s.be = be
+			s.corruptionChecker = &fakeCorruptionChecker{snapshotCheckErr: tc.checkErr}
+
+			s.start()
+			defer s.Stop()
+
+			// ask the server to send a snapshot; the snapTransporter saves the
+			// real db stream as member/snap/0000000000000001.snap.db
+			n.readyc <- raft.Ready{Messages: []*raftpb.Message{{Type: raftpb.MsgSnap.Enum()}}}
+			snapMsg := <-snapDoneC
+			snapMsg.Snapshot.Metadata.Index = new(uint64(1))
+
+			// apply in the test goroutine so the fail-closed panic is observable
+			ep := &etcdProgress{}
+			notifyc := make(chan struct{}, 1)
+			notifyc <- struct{}{} // raft already persisted the snapshot
+			panicked := false
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						panicked = true
+					}
+				}()
+				s.applySnapshot(ep, &toApply{snapshot: snapMsg.Snapshot, notifyc: notifyc})
+			}()
+
+			dbPath := cfg.BackendPath()
+			if tc.expectPanic {
+				if !panicked {
+					t.Fatal("expected applySnapshot to panic on confirmed corruption")
+				}
+				if !fileutil.Exist(dbPath + ".corrupt") {
+					t.Errorf("expected the adopted db to be quarantined at %s.corrupt", dbPath)
+				}
+				if fileutil.Exist(dbPath) {
+					t.Errorf("expected db %s to be renamed away (quarantined)", dbPath)
+				}
+				return
+			}
+			if panicked {
+				t.Fatal("unexpected panic when the snapshot matches peers")
+			}
+			if !fileutil.Exist(dbPath) {
+				t.Errorf("expected db at %s after a successful apply", dbPath)
+			}
+			if fileutil.Exist(dbPath + ".corrupt") {
+				t.Errorf("unexpected quarantine file %s.corrupt", dbPath)
+			}
+			if ep.appliedi != 1 {
+				t.Errorf("expected appliedi=1 after apply, got %d", ep.appliedi)
+			}
+		})
 	}
 }
 
@@ -808,6 +930,9 @@ func TestConcurrentApplyAndSnapshotV3(t *testing.T) {
 
 	s.kv = mvcc.New(lg, be, &lease.FakeLessor{}, mvcc.StoreConfig{})
 	s.be = be
+	// applySnapshot now verifies the restored snapshot against peers
+	// (issue #22928); no members in this cluster, so the check passes.
+	s.corruptionChecker = newCorruptionChecker(lg, s, s.kv.HashStorage())
 
 	s.start()
 	defer s.Stop()
