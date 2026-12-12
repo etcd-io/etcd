@@ -1176,3 +1176,55 @@ func TestAuthFromKeyPerm(t *testing.T) {
 		}
 	})
 }
+
+func TestAuthCertCN(t *testing.T) {
+	testRunner.BeforeTest(t)
+	tcs := []struct {
+		name       string
+		noPassword bool
+	}{
+		{name: "EmptyPassword"},
+		{name: "NoPassword", noPassword: true},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			clus := testRunner.NewCluster(ctx, t, config.WithClusterConfig(config.ClusterConfig{
+				ClusterSize:    1,
+				ClientTLS:      config.ManualTLS,
+				ClientCertAuth: true,
+			}))
+			defer clus.Close()
+			// certClient sends no username or password, so the server authenticates
+			// it by the CommonName of its client certificate.
+			certClient := testutils.MustClient(clus.Client())
+			testutils.ExecuteUntil(ctx, t, func() {
+				const cnUserName = "example.com" // CommonName of the test client certificate
+				cnRole := authRole{role: "test-role-cn", permission: clientv3.PermissionType(clientv3.PermReadWrite), key: "hoo"}
+				userRole := authRole{role: testRoleName, permission: clientv3.PermissionType(clientv3.PermReadWrite), key: "bar"}
+				require.NoErrorf(t, setupAuth(certClient, []authRole{cnRole, userRole}, []authUser{rootUser, testUser}), "failed to enable auth")
+
+				rootAuthClient := testutils.MustClient(clus.Client(WithAuth(rootUserName, rootPassword)))
+				_, err := rootAuthClient.UserAdd(ctx, cnUserName, "", config.UserAddOptions{NoPassword: tc.noPassword})
+				require.NoError(t, err)
+				_, err = rootAuthClient.UserGrantRole(ctx, cnUserName, cnRole.role)
+				require.NoError(t, err)
+
+				testUserAuthClient := testutils.MustClient(clus.Client(WithAuth(testUserName, testPassword)))
+
+				// try a granted key for each user
+				_, err = certClient.Put(ctx, "hoo", "bar", config.PutOptions{})
+				require.NoError(t, err)
+				_, err = testUserAuthClient.Put(ctx, "bar", "bar", config.PutOptions{})
+				require.NoError(t, err)
+
+				// try a non-granted key for each user
+				_, err = certClient.Put(ctx, "baz", "bar", config.PutOptions{})
+				require.ErrorContains(t, err, PermissionDenied)
+				_, err = testUserAuthClient.Put(ctx, "baz", "bar", config.PutOptions{})
+				require.ErrorContains(t, err, PermissionDenied)
+			})
+		})
+	}
+}
