@@ -90,7 +90,9 @@ func (sl *SimpleLessor) Grant(id lease.LeaseID, ttl int64) (*lease.Lease, error)
 
 func (sl *SimpleLessor) Revoke(id lease.LeaseID) error { return nil }
 
-func (sl *SimpleLessor) Checkpoint(id lease.LeaseID, remainingTTL int64) error { return nil }
+func (sl *SimpleLessor) Checkpoint(id lease.LeaseID, remainingTTL int64, renewGeneration int64) error {
+	return nil
+}
 
 func (sl *SimpleLessor) Attach(id lease.LeaseID, items []lease.LeaseItem) error { return nil }
 
