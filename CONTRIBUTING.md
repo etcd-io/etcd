@@ -112,16 +112,20 @@ Follow the steps below to set up the environment:
 - Install Go by following [installation](https://go.dev/doc/install). Please check the minimal go version in [go.mod file](./go.mod#L3).
 - Install build tools:
   - [`make`](https://www.gnu.org/software/make/): For Debian-based distributions
-    you can run `sudo apt-get install build-essential`
+    you can run `sudo apt-get install build-essential`. For openSUSE you can run
+    `sudo zypper install gcc gcc-c++ make`
   - [`protoc`](https://protobuf.dev/): You can download it for your os. Use
     version
     [`v36.2`](https://github.com/protocolbuffers/protobuf/releases/tag/v36.2).
   - [`yamllint`](https://www.yamllint.com/): For Debian-based distribution you
-    can run `sudo apt-get install yamllint`
+    can run `sudo apt-get install yamllint`. For openSUSE you can run
+    `sudo zypper install python3-yamllint`
   - [`jq`](https://jqlang.github.io/jq/): For Debian-based distribution you can
-    run `sudo apt-get install jq`
+    run `sudo apt-get install jq`. For openSUSE you can run
+    `sudo zypper install jq`
   - [`xz`](https://tukaani.org/xz/): For Debian-based distribution you can run
-    `sudo apt-get install xz-utils`
+    `sudo apt-get install xz-utils`. For openSUSE you can run
+    `sudo zypper install xz`
 - Verify that everything is installed by running `make build`
 
 Note: `make build` runs with `-v`. Other build flags can be added through env `GO_BUILD_FLAGS`, **if required**. Eg.,
