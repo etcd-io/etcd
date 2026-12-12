@@ -58,7 +58,8 @@ local g = import 'g.libsonnet';
     raftProposals(title, targets):
       self.base(title, targets),
     leaderElections(title, targets):
-      self.base(title, targets),
+      self.base(title, targets)
+      + timeSeries.standardOptions.withDecimals(0),
     peerRtt(title, targets):
       self.base(title, targets)
       + timeSeries.standardOptions.withUnit('s'),
