@@ -252,6 +252,9 @@ func setupLogRotation(logOutputs []string, logRotateConfigJSON string) error {
 	var logRotationCfg logRotationConfig
 	outputFilePaths := 0
 	for _, v := range logOutputs {
+		if v == "" {
+			return ErrLogRotationInvalidLogOutput
+		}
 		switch v {
 		case DefaultLogOutput, StdErrLogOutput, StdOutLogOutput:
 			continue

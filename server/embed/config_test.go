@@ -659,6 +659,13 @@ func TestLogRotation(t *testing.T) {
 			wantErrMsg:        ErrLogRotationInvalidLogOutput,
 		},
 		{
+			name:              "empty file target",
+			logOutputs:        []string{""},
+			logRotationConfig: DefaultLogRotationConfig,
+			wantErr:           true,
+			wantErrMsg:        ErrLogRotationInvalidLogOutput,
+		},
+		{
 			name:              "multiple file targets",
 			logOutputs:        []string{"/tmp/path1", "/tmp/path2"},
 			logRotationConfig: DefaultLogRotationConfig,
