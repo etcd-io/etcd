@@ -15,6 +15,10 @@
 package etcdutl
 
 import (
+	"io"
+	"os"
+	"path/filepath"
+
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
 
@@ -57,7 +61,21 @@ func calculateHashKV(dbPath string, rev int64) (HashKV, error) {
 	if err := validateFilePath(dbPath); err != nil {
 		return HashKV{}, err
 	}
-	b := backend.NewDefaultBackend(zap.NewNop(), dbPath, backend.WithTimeout(FlockTimeout))
+	// Opening the database with the backend and building the mvcc store on it
+	// commits a write transaction (e.g. bucket initialization), which would
+	// modify the file being hashed. Hash a temporary copy instead so the input
+	// file is left untouched (a snapshot must keep matching its appended
+	// checksum for "snapshot restore" to work).
+	tmpDir, err := os.MkdirTemp("", "etcdutl-hashkv")
+	if err != nil {
+		return HashKV{}, err
+	}
+	defer os.RemoveAll(tmpDir)
+	tmpPath := filepath.Join(tmpDir, filepath.Base(dbPath))
+	if err := copyFile(tmpPath, dbPath); err != nil {
+		return HashKV{}, err
+	}
+	b := backend.NewDefaultBackend(zap.NewNop(), tmpPath, backend.WithTimeout(FlockTimeout))
 	defer b.Close()
 	// Since `etcdutl hashkv` only hashes the keyspace and ignores leases, we use a simple lessor to simplify the implementation.
 	st := mvcc.NewStore(zap.NewNop(), b, &SimpleLessor{}, mvcc.StoreConfig{})
@@ -73,4 +91,21 @@ func calculateHashKV(dbPath string, rev int64) (HashKV, error) {
 		HashRevision:    h.Revision,
 		CompactRevision: h.CompactRevision,
 	}, nil
+}
+
+func copyFile(dst, src string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	if _, err = io.Copy(out, in); err != nil {
+		return err
+	}
+	return out.Sync()
 }

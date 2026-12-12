@@ -15,6 +15,8 @@
 package etcdutl
 
 import (
+	"crypto/sha256"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -25,6 +27,29 @@ import (
 	"go.etcd.io/etcd/server/v3/storage/backend"
 	"go.etcd.io/etcd/server/v3/storage/mvcc"
 )
+
+func TestCalculateHashKVDoesNotModifyFile(t *testing.T) {
+	tempDir := t.TempDir()
+	dbPath := filepath.Join(tempDir, "test.db")
+
+	b := backend.NewDefaultBackend(zap.NewNop(), dbPath)
+	st := mvcc.NewStore(zap.NewNop(), b, &lease.FakeLessor{}, mvcc.StoreConfig{})
+	st.Put([]byte("key"), []byte("value"), 1)
+	st.Close()
+	b.Close()
+
+	before, err := os.ReadFile(dbPath)
+	assert.NilError(t, err)
+	sumBefore := sha256.Sum256(before)
+
+	_, err = calculateHashKV(dbPath, 0)
+	assert.NilError(t, err)
+
+	after, err := os.ReadFile(dbPath)
+	assert.NilError(t, err)
+	sumAfter := sha256.Sum256(after)
+	assert.DeepEqual(t, sumBefore, sumAfter)
+}
 
 func TestCalculateHashKV(t *testing.T) {
 	type testCase struct {
