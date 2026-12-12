@@ -16,6 +16,7 @@ package mvcc
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -695,5 +696,95 @@ func checkRevisionsAfterCompaction(t *testing.T, ti index, compactRev int64, kep
 		got, total := ti.Revisions([]byte("foo"), []byte("fop"), atRev, 0, true)
 		require.ElementsMatchf(t, want, got, "revisions at %d after compact(%d)", atRev, compactRev)
 		require.Equalf(t, len(want), total, "total at %d after compact(%d)", atRev, compactRev)
+	}
+}
+
+func TestIndexBuilderGet(t *testing.T) {
+	key := []byte("foo")
+	b := newTreeIndexBuilder(zaptest.NewLogger(t))
+
+	b.Put(key, Revision{Main: 2}, Revision{Main: 4}, 2)
+	b.Put(key, Revision{Main: 2}, Revision{Main: 6}, 3)
+	require.NoError(t, b.Tombstone(key, Revision{Main: 8}))
+	require.ErrorIs(t, b.Tombstone(key, Revision{Main: 9}), ErrRevisionNotFound)
+	b.Put(key, Revision{Main: 10}, Revision{Main: 10}, 1)
+	b.Put(key, Revision{Main: 10}, Revision{Main: 12, Sub: 1}, 2)
+	ti := b.Build()
+
+	tests := []struct {
+		atRev int64
+
+		wantModRev     Revision
+		wantCreatedRev Revision
+		wantVer        int64
+		wantErr        error
+	}{
+		{3, Revision{}, Revision{}, 0, ErrRevisionNotFound},
+		{4, Revision{Main: 4}, Revision{Main: 2}, 2, nil},
+		{6, Revision{Main: 6}, Revision{Main: 2}, 3, nil},
+		{8, Revision{}, Revision{}, 0, ErrRevisionNotFound},
+		{10, Revision{Main: 10}, Revision{Main: 10}, 1, nil},
+		{12, Revision{Main: 12, Sub: 1}, Revision{Main: 10}, 2, nil},
+	}
+	for _, tt := range tests {
+		modRev, createdRev, ver, err := ti.Get(key, tt.atRev)
+		require.ErrorIsf(t, err, tt.wantErr, "atRev %d", tt.atRev)
+		require.Equalf(t,
+			[]Revision{tt.wantModRev, tt.wantCreatedRev},
+			[]Revision{modRev, createdRev}, "atRev %d", tt.atRev)
+		require.Equalf(t, tt.wantVer, ver, "atRev %d", tt.atRev)
+	}
+}
+
+func TestIndexBuilderRestoreTombstone(t *testing.T) {
+	key := []byte("foo")
+	b := newTreeIndexBuilder(zaptest.NewLogger(t))
+
+	require.NoError(t, b.Tombstone(key, Revision{Main: 5}))
+	require.ErrorIs(t, b.Tombstone(key, Revision{Main: 6}), ErrRevisionNotFound)
+	ti := b.Build()
+
+	_, _, _, err := ti.Get(key, 5)
+	require.ErrorIs(t, err, ErrRevisionNotFound)
+	require.Empty(t, ti.Keep(5))
+	require.Equal(t, map[Revision]struct{}{{Main: 5}: {}}, ti.Compact(5))
+
+	ti.Put(key, Revision{Main: 7})
+	modRev, createdRev, ver, err := ti.Get(key, 7)
+	require.NoError(t, err)
+	require.Equal(t, []Revision{{Main: 7}, {Main: 7}}, []Revision{modRev, createdRev})
+	require.Equal(t, int64(1), ver)
+	require.Equal(t, map[Revision]struct{}{{Main: 7}: {}}, ti.Compact(7))
+}
+
+func TestIndexBuilderRangeManyKeys(t *testing.T) {
+	numKeys := restoreChunkKeys + 100
+	b := newTreeIndexBuilder(zaptest.NewLogger(t))
+
+	for i := range numKeys {
+		key := fmt.Appendf(nil, "k-%08d", i)
+		rev := Revision{Main: int64(i + 1)}
+		b.Put(key, rev, rev, 1)
+	}
+	for i := range numKeys {
+		key := fmt.Appendf(nil, "k-%08d", i)
+		rev := Revision{Main: int64(numKeys + i + 1)}
+		if i%2 == 0 {
+			b.Put(key, Revision{Main: int64(i + 1)}, rev, 2)
+		} else {
+			require.NoError(t, b.Tombstone(key, rev))
+		}
+	}
+	ti := b.Build()
+
+	keys, modifies, creates, versions, total := ti.Range([]byte{}, []byte{}, int64(numKeys*2), 0, true)
+	require.Equal(t, (numKeys+1)/2, total)
+	require.Len(t, keys, total)
+	for j, key := range keys {
+		i := j * 2
+		require.Equal(t, fmt.Appendf(nil, "k-%08d", i), key)
+		require.Equal(t, Revision{Main: int64(numKeys + i + 1)}, modifies[j])
+		require.Equal(t, Revision{Main: int64(i + 1)}, creates[j])
+		require.Equal(t, int64(2), versions[j])
 	}
 }
