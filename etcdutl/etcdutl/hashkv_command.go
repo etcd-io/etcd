@@ -15,9 +15,13 @@
 package etcdutl
 
 import (
+	"fmt"
+	"os"
+
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
 
+	bolt "go.etcd.io/bbolt"
 	"go.etcd.io/etcd/pkg/v3/cobrautl"
 	"go.etcd.io/etcd/server/v3/storage/backend"
 	"go.etcd.io/etcd/server/v3/storage/mvcc"
@@ -57,7 +61,16 @@ func calculateHashKV(dbPath string, rev int64) (HashKV, error) {
 	if err := validateFilePath(dbPath); err != nil {
 		return HashKV{}, err
 	}
-	b := backend.NewDefaultBackend(zap.NewNop(), dbPath, backend.WithTimeout(FlockTimeout))
+	// Copy the database via a read-only bbolt transaction so the original file
+	// (including any appended snapshot checksum) is never modified while still
+	// respecting bbolt file locks.
+	tempDBPath, err := copyDatabaseToTemp(dbPath)
+	if err != nil {
+		return HashKV{}, err
+	}
+	defer os.Remove(tempDBPath)
+
+	b := backend.NewDefaultBackend(zap.NewNop(), tempDBPath, backend.WithTimeout(FlockTimeout))
 	defer b.Close()
 	// Since `etcdutl hashkv` only hashes the keyspace and ignores leases, we use a simple lessor to simplify the implementation.
 	st := mvcc.NewStore(zap.NewNop(), b, &SimpleLessor{}, mvcc.StoreConfig{})
@@ -73,4 +86,31 @@ func calculateHashKV(dbPath string, rev int64) (HashKV, error) {
 		HashRevision:    h.Revision,
 		CompactRevision: h.CompactRevision,
 	}, nil
+}
+
+func copyDatabaseToTemp(dbPath string) (string, error) {
+	src, err := bolt.Open(dbPath, 0o400, &bolt.Options{ReadOnly: true, Timeout: FlockTimeout})
+	if err != nil {
+		return "", fmt.Errorf("failed to open database %q: %w", dbPath, err)
+	}
+	defer src.Close()
+
+	tempDB, err := os.CreateTemp("", "etcdutl-hashkv-*")
+	if err != nil {
+		return "", fmt.Errorf("failed to create temporary database copy: %w", err)
+	}
+	tempDBPath := tempDB.Name()
+
+	err = src.View(func(tx *bolt.Tx) error {
+		_, werr := tx.WriteTo(tempDB)
+		return werr
+	})
+	if cerr := tempDB.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(tempDBPath)
+		return "", fmt.Errorf("failed to copy database to temporary file: %w", err)
+	}
+	return tempDBPath, nil
 }
