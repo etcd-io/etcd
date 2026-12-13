@@ -16,6 +16,7 @@ Previous change logs can be found at [CHANGELOG-3.5](https://github.com/etcd-io/
 - Bump the OpenTelemetry Go API and SDK from `v1.45.0` to `v1.47.0` to address [CVE-2026-128085](https://pkg.go.dev/vuln/GO-2026-6974) and [CVE-2026-128086](https://pkg.go.dev/vuln/GO-2026-6975) ([#22934](https://github.com/etcd-io/etcd/pull/22934)).
 - [Bump bbolt to v1.4.4](https://github.com/etcd-io/etcd/pull/23054).
 - Compile binaries using [go 1.26.12](https://github.com/etcd-io/etcd/pull/23076).
+- [Bump golang.org/x/net from v0.62.0 to v0.64.0 to address CVE-2026-97044, CVE-2026-97047](https://github.com/etcd-io/etcd/pull/23113).
 
 ---
 
