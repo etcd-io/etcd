@@ -48,6 +48,7 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/trace"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 )
 
 type serveCtx struct {
@@ -330,7 +331,14 @@ func (sctx *serveCtx) registerGateway(dial func(ctx context.Context) (*grpc.Clie
 	if err != nil {
 		return nil, err
 	}
-	gwmux := gw.NewServeMux()
+	gwmux := gw.NewServeMux(
+		// Always mark requests that pass through the gateway. The auth layer
+		// uses this mark to ignore the gateway's own client certificate CN.
+		// It must not depend on any header sent by the caller.
+		gw.WithMetadata(func(context.Context, *http.Request) metadata.MD {
+			return metadata.Pairs("grpcgateway-accept", "true")
+		}),
+	)
 
 	handlers := []registerHandlerFunc{
 		etcdservergw.RegisterKVHandler,
