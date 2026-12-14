@@ -33,6 +33,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/net/trace"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/encoding/protojson"
 
 	etcdservergw "go.etcd.io/etcd/api/v3/etcdserverpb/gw"
@@ -338,6 +339,12 @@ func (sctx *serveCtx) registerGateway(dial func(ctx context.Context) (*grpc.Clie
 
 	// Refer to https://grpc-ecosystem.github.io/grpc-gateway/docs/mapping/customizing_your_gateway/
 	gwmux := gw.NewServeMux(
+		// Always mark requests that pass through the gateway. The auth layer
+		// uses this mark to ignore the gateway's own client certificate CN.
+		// It must not depend on any header sent by the caller.
+		gw.WithMetadata(func(context.Context, *http.Request) metadata.MD {
+			return metadata.Pairs("grpcgateway-accept", "true")
+		}),
 		gw.WithMarshalerOption(gw.MIMEWildcard,
 			&gw.HTTPBodyMarshaler{
 				Marshaler: &gw.JSONPb{
