@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/stretchr/testify/require"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
 )
@@ -48,6 +49,24 @@ func TestModelDeterministic(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTxnPreservesParentState(t *testing.T) {
+	empty := freshEtcdState([]string{"key"})
+	withLease, _ := empty.Step(leaseGrantRequest(7))
+	input, _ := withLease.Step(putWithLeaseRequest("key", "before", 7))
+	before := input.DeepCopy()
+
+	overwritten, _ := input.Step(putRequest("key", "after"))
+	require.NotNil(t, overwritten.KeyValues[0])
+	require.Equal(t, ToValueOrHash("after"), overwritten.KeyValues[0].Value)
+	require.Nil(t, overwritten.KeyLeases[0])
+	require.Equalf(t, before, input, "overwrite changed the input state")
+
+	deleted, _ := input.Step(deleteRequest("key"))
+	require.Nil(t, deleted.KeyValues[0])
+	require.Nil(t, deleted.KeyLeases[0])
+	require.Equalf(t, before, input, "delete changed the input state")
 }
 
 func TestEtcdStateEqual(t *testing.T) {
