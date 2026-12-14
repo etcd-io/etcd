@@ -21,17 +21,7 @@ source "${ETCD_ROOT_DIR}/scripts/test_lib.sh"
 
 MARKDOWN_MARKER_VERSION=${MARKDOWN_MARKER_VERSION:="v0.10.0"}
 
-if [ -z "${OS:-}" ]; then
-  OS=$(uname -s | tr '[:upper:]' '[:lower:]')
-fi
-
-if [ -z "${ARCH:-}" ]; then
-  ARCH=$(uname -m)
-
-  if [ "$ARCH" = "arm64" ]; then
-    ARCH="aarch64"
-  fi
-fi
+detect_host_platform
 
 marker="marker"
 # TODO: check other markdown files when marker handles headers with '[]'
