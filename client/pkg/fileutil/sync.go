@@ -27,3 +27,8 @@ func Fsync(f *os.File) error {
 func Fdatasync(f *os.File) error {
 	return f.Sync()
 }
+
+// DropPageCache is only supported on linux; it does nothing on other platforms.
+func DropPageCache(f *os.File) error {
+	return nil
+}

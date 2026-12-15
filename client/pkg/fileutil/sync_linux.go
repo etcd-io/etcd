@@ -19,6 +19,8 @@ package fileutil
 import (
 	"os"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // Fsync is a wrapper around file.Sync(). Special handling is needed on darwin platform.
@@ -31,4 +33,12 @@ func Fsync(f *os.File) error {
 // to be correctly handled.
 func Fdatasync(f *os.File) error {
 	return syscall.Fdatasync(int(f.Fd()))
+}
+
+// DropPageCache asks the kernel to drop the clean cached pages of f, so that
+// they are read from the disk again. When a write fails, Linux keeps the new
+// contents in the page cache and marks them clean, although they never reached
+// the disk. A later fsync then succeeds without writing them.
+func DropPageCache(f *os.File) error {
+	return unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED)
 }
