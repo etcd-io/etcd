@@ -157,7 +157,7 @@ func (s EtcdState) Step(request EtcdRequest) (EtcdState, MaybeEtcdResponse) {
 }
 
 func (s EtcdState) stepRange(request EtcdRequest) (EtcdState, MaybeEtcdResponse) {
-	if request.Range.Revision == 0 || request.Range.Revision == s.Revision {
+	if request.Range.Revision <= 0 || request.Range.Revision == s.Revision {
 		resp := s.getRange(request.Range.RangeOptions)
 		return s, MaybeEtcdResponse{EtcdResponse: EtcdResponse{Range: &resp, Revision: s.Revision}}
 	}
@@ -275,8 +275,10 @@ func (s EtcdState) stepLeaseGrant(request EtcdRequest) (EtcdState, MaybeEtcdResp
 	if request.LeaseGrant.LeaseID == 0 {
 		return newState, MaybeEtcdResponse{EtcdResponse: EtcdResponse{Revision: newState.Revision, LeaseGrant: &LeaseGrantResponse{}}}
 	}
-	newState.Leases = append(newState.Leases, request.LeaseGrant.LeaseID)
-	sort.Slice(newState.Leases, func(i, j int) bool { return newState.Leases[i] < newState.Leases[j] })
+	if !newState.leaseExists(request.LeaseGrant.LeaseID) {
+		newState.Leases = append(newState.Leases, request.LeaseGrant.LeaseID)
+		sort.Slice(newState.Leases, func(i, j int) bool { return newState.Leases[i] < newState.Leases[j] })
+	}
 	return newState, MaybeEtcdResponse{EtcdResponse: EtcdResponse{Revision: newState.Revision, LeaseGrant: &LeaseGrantResponse{}}}
 }
 
@@ -329,7 +331,7 @@ func (s EtcdState) getRange(options RangeOptions) RangeResponse {
 				continue
 			}
 			k := s.Keys[i]
-			if k >= options.Start && k < options.End {
+			if k >= options.Start && (options.End == "\x00" || k < options.End) {
 				kv := KeyValue{Key: k, ValueRevision: *v}
 				if options.KeysOnly {
 					kv.ValueRevision.Value = ValueOrHash{}
@@ -348,10 +350,14 @@ func (s EtcdState) getRange(options RangeOptions) RangeResponse {
 	} else {
 		value, ok := s.GetValue(options.Start)
 		if ok {
-			response.KVs = append(response.KVs, KeyValue{
+			kv := KeyValue{
 				Key:           options.Start,
 				ValueRevision: *value,
-			})
+			}
+			if options.KeysOnly {
+				kv.ValueRevision.Value = ValueOrHash{}
+			}
+			response.KVs = append(response.KVs, kv)
 			response.Count = 1
 		}
 	}
