@@ -186,12 +186,15 @@ func (s *store) Write(trace *traceutil.Trace) TxnWrite {
 
 func (tw *storeTxnWrite) Rev() int64 { return tw.beginRev }
 
-func (tw *storeTxnWrite) Range(ctx context.Context, key, end []byte, ro RangeOptions) (r *RangeResult, err error) {
-	rev := tw.beginRev
+func (tw *storeTxnWrite) queryRev() int64 {
 	if len(tw.changes) > 0 {
-		rev++
+		return tw.beginRev + 1
 	}
-	return tw.rangeKeys(ctx, key, end, rev, ro)
+	return tw.beginRev
+}
+
+func (tw *storeTxnWrite) Range(ctx context.Context, key, end []byte, ro RangeOptions) (r *RangeResult, err error) {
+	return tw.rangeKeys(ctx, key, end, tw.queryRev(), ro)
 }
 
 func (tw *storeTxnWrite) DeleteRange(key, end []byte) (int64, int64) {
@@ -221,34 +224,28 @@ func (tw *storeTxnWrite) End() {
 }
 
 func (tw *storeTxnWrite) put(key, value []byte, leaseID lease.LeaseID) {
-	rev := tw.beginRev + 1
-	c := rev
+	modRev := tw.beginRev + 1
+	createdRev := modRev
 	oldLease := lease.NoLease
-
-	// The index does not have rev before the first change of the txn.
-	rrev := tw.beginRev
-	if len(tw.changes) > 0 {
-		rrev++
-	}
 
 	// if the key exists before, use its previous created and
 	// get its previous leaseID
-	_, created, ver, err := tw.s.kvindex.Get(key, rrev)
+	_, created, ver, err := tw.s.kvindex.Get(key, tw.queryRev())
 	if err == nil {
-		c = created.Main
+		createdRev = created.Main
 		oldLease = tw.s.le.GetLease(lease.LeaseItem{Key: string(key)})
 		tw.trace.Step("get key's previous created_revision and leaseID")
 	}
 	ibytes := NewRevBytes()
-	idxRev := Revision{Main: rev, Sub: int64(len(tw.changes))}
+	idxRev := Revision{Main: modRev, Sub: int64(len(tw.changes))}
 	ibytes = RevToBytes(idxRev, ibytes)
 
 	ver = ver + 1
 	kv := &mvccpb.KeyValue{
 		Key:            key,
 		Value:          value,
-		CreateRevision: c,
-		ModRevision:    rev,
+		CreateRevision: createdRev,
+		ModRevision:    modRev,
 		Version:        ver,
 		Lease:          int64(leaseID),
 	}
@@ -297,11 +294,7 @@ func (tw *storeTxnWrite) put(key, value []byte, leaseID lease.LeaseID) {
 }
 
 func (tw *storeTxnWrite) deleteRange(key, end []byte) int64 {
-	rrev := tw.beginRev
-	if len(tw.changes) > 0 {
-		rrev++
-	}
-	keys, _, _, _, _ := tw.s.kvindex.Range(key, end, rrev, 0, false)
+	keys, _, _, _, _ := tw.s.kvindex.Range(key, end, tw.queryRev(), 0, false)
 	if len(keys) == 0 {
 		return 0
 	}
