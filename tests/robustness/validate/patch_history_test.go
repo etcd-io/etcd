@@ -24,6 +24,7 @@ import (
 	"github.com/anishathalye/porcupine"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"go.uber.org/zap/zaptest"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/tests/v3/robustness/identity"
@@ -514,8 +515,32 @@ func TestPatchHistory(t *testing.T) {
 				putRequest("key", "value"),
 			},
 			expectedRemainingOperations: []porcupine.Operation{
-				{Return: 399, Output: model.MaybeEtcdResponse{Error: "failed"}},
+				{Return: 399, Output: model.MaybeEtcdResponse{Persisted: true}},
 				{Return: 400, Output: txnResponse(0, model.EtcdOperationResult{})},
+			},
+		},
+		{
+			name: "failed mixed-uniqueness txn with unique persisted write is patched to Persisted",
+			historyFunc: func(h *model.AppendableHistory) {
+				h.AppendDelete("x", 10, 15, &clientv3.DeleteResponse{}, nil)
+				h.AppendTxn(nil, []clientv3.Op{clientv3.OpPut("k", "u1")}, []clientv3.Op{clientv3.OpDelete("x")}, 30, 40, nil, errors.New("failed"))
+				h.AppendCompact(1, 50, 60, &clientv3.CompactResponse{}, nil)
+			},
+			persistedRequest: []model.EtcdRequest{
+				deleteRequest("x"),
+				{
+					Type: model.Txn,
+					Txn: &model.TxnRequest{
+						OperationsOnSuccess: []model.EtcdOperation{{Type: model.PutOperation, Put: model.PutOptions{Key: "k", Value: model.ToValueOrHash("u1")}}},
+						OperationsOnFailure: []model.EtcdOperation{{Type: model.DeleteOperation, Delete: model.DeleteOptions{Key: "x"}}},
+					},
+				},
+				compactRequest(1),
+			},
+			expectedRemainingOperations: []porcupine.Operation{
+				{Return: 15, Output: txnResponse(0, model.EtcdOperationResult{})},
+				{Return: 59, Output: model.MaybeEtcdResponse{Persisted: true}},
+				{Return: 60, Output: model.MaybeEtcdResponse{EtcdResponse: model.EtcdResponse{Revision: -1, Compact: &model.CompactResponse{}}}},
 			},
 		},
 		{
@@ -616,4 +641,80 @@ func compactRequest(revision int64) model.EtcdRequest {
 			Revision: revision,
 		},
 	}
+}
+
+func TestPatchHistoryWALProvenPersistedRejected(t *testing.T) {
+	t.Run("failed unique Compact proven persisted in WAL rejects subsequent read of compacted rev", func(t *testing.T) {
+		putE := putRequest("e", "1")
+		reports := []report.ClientReport{
+			{
+				ClientID: 0,
+				KeyValue: []porcupine.Operation{
+					{ClientId: 0, Input: getRequest("a"), Call: 1, Return: 2, Output: getResponse(1)},
+					{ClientId: 0, Input: putRequest("a", "1"), Call: 10, Return: 20, Output: txnResponse(2, model.EtcdOperationResult{})},
+					{ClientId: 0, Input: putRequest("b", "1"), Call: 30, Return: 40, Output: txnResponse(3, model.EtcdOperationResult{})},
+					{ClientId: 0, Input: putRequest("c", "1"), Call: 50, Return: 60, Output: txnResponse(4, model.EtcdOperationResult{})},
+					{ClientId: 0, Input: putRequest("d", "1"), Call: 70, Return: 80, Output: txnResponse(5, model.EtcdOperationResult{})},
+					{ClientId: 0, Input: compactRequest(5), Call: 90, Return: 100, Output: errorResponse(errors.New("timeout"))},
+					{ClientId: 0, Input: putE, Call: 110, Return: 120, Output: txnResponse(6, model.EtcdOperationResult{})},
+					{ClientId: 0, Input: rangeRequest("b", "", 3, 0), Call: 125, Return: 130, Output: model.MaybeEtcdResponse{
+						EtcdResponse: model.EtcdResponse{
+							Revision: 6,
+							Range: &model.RangeResponse{
+								KVs:   []model.KeyValue{{Key: "b", ValueRevision: model.ValueRevision{Value: model.ToValueOrHash("1"), ModRevision: 3, Version: 1}}},
+								Count: 1,
+							},
+						},
+					}},
+				},
+			},
+		}
+		persisted := []model.EtcdRequest{
+			putRequest("a", "1"),
+			putRequest("b", "1"),
+			putRequest("c", "1"),
+			putRequest("d", "1"),
+			compactRequest(5),
+			putE,
+		}
+		res := ValidateAndReturnVisualize(zaptest.NewLogger(t), Config{}, reports, persisted, 5*time.Second)
+		if res.Linearization.Status != Failure || res.Linearization.Message != "illegal" {
+			t.Fatalf("expected linearization illegal, got status=%v message=%q err=%v", res.Linearization.Status, res.Linearization.Message, res.Error())
+		}
+	})
+
+	t.Run("failed mixed-uniqueness Txn proven persisted in WAL rejects empty read after WAL bound", func(t *testing.T) {
+		mixedTxn := model.EtcdRequest{
+			Type: model.Txn,
+			Txn: &model.TxnRequest{
+				OperationsOnSuccess: []model.EtcdOperation{{Type: model.PutOperation, Put: model.PutOptions{Key: "k", Value: model.ToValueOrHash("u1")}}},
+				OperationsOnFailure: []model.EtcdOperation{{Type: model.DeleteOperation, Delete: model.DeleteOptions{Key: "x"}}},
+			},
+		}
+		reports := []report.ClientReport{
+			{
+				ClientID: 0,
+				KeyValue: []porcupine.Operation{
+					{ClientId: 0, Input: getRequest("k"), Call: 1, Return: 2, Output: getResponse(1)},
+					{ClientId: 0, Input: deleteRequest("x"), Call: 10, Return: 15, Output: txnResponse(1, model.EtcdOperationResult{})},
+					{ClientId: 0, Input: deleteRequest("x"), Call: 20, Return: 25, Output: txnResponse(1, model.EtcdOperationResult{})},
+					{ClientId: 0, Input: mixedTxn, Call: 30, Return: 40, Output: errorResponse(errors.New("timeout"))},
+					{ClientId: 0, Input: compactRequest(1), Call: 50, Return: 60, Output: model.MaybeEtcdResponse{
+						EtcdResponse: model.EtcdResponse{Revision: -1, Compact: &model.CompactResponse{}},
+					}},
+					{ClientId: 0, Input: getRequest("k"), Call: 65, Return: 70, Output: getResponse(1)},
+				},
+			},
+		}
+		persisted := []model.EtcdRequest{
+			deleteRequest("x"),
+			deleteRequest("x"),
+			mixedTxn,
+			compactRequest(1),
+		}
+		res := ValidateAndReturnVisualize(zaptest.NewLogger(t), Config{}, reports, persisted, 5*time.Second)
+		if res.Linearization.Status != Failure || res.Linearization.Message != "illegal" {
+			t.Fatalf("expected linearization illegal, got status=%v message=%q err=%v", res.Linearization.Status, res.Linearization.Message, res.Error())
+		}
+	})
 }
