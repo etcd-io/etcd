@@ -3,16 +3,22 @@ Previous change logs can be found at [CHANGELOG-3.6](https://github.com/etcd-io/
 
 ---
 
-## v3.7.5 (TBC)
+## v3.7.6 (TBC)
+
+---
+
+## v3.7.5 (2026-12-15)
 
 ### etcd server
 
 - Fix [RBAC authorization bypass where a non-nil, zero-length range_end was treated as an open-ended range despite only being authorized for a single key](https://github.com/etcd-io/etcd/pull/23024)
 - [Reduce lease keepalive delays by skipping the read-index wait when Raft detects a loss of leadership](https://github.com/etcd-io/etcd/pull/23099).
+- [Sync database directory after defrag rename](https://github.com/etcd-io/etcd/pull/23098).
 
 ### package `client/pkg/v3`
 
 - Fix [peer read and write timeouts not being applied to rafthttp connections](https://github.com/etcd-io/etcd/pull/23079)
+- Fix [handle hosts without ports or with schemes in SelfCert](https://github.com/etcd-io/etcd/pull/23012).
 
 ### Dependencies
 
@@ -21,6 +27,10 @@ Previous change logs can be found at [CHANGELOG-3.6](https://github.com/etcd-io/
 - [Bump bbolt to v1.5.1](https://github.com/etcd-io/etcd/pull/23064).
 - Compile binaries using [go 1.26.12](https://github.com/etcd-io/etcd/pull/23075).
 - [Bump golang.org/x/net from v0.62.0 to v0.64.0 to address CVE-2026-97044, CVE-2026-97047](https://github.com/etcd-io/etcd/pull/23114).
+
+### tools/etcd-dump-logs
+
+- [Fix `nil` pointer dereference in `-raw` mode](https://github.com/etcd-io/etcd/pull/23051).
 
 ---
 
