@@ -18,15 +18,16 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/anishathalye/porcupine"
 )
 
 // NonDeterministicModel extends DeterministicModel to allow for clients with imperfect knowledge of the request's destiny.
-// An unknown/error response doesn't inform whether the request was persisted or not, so the model
-// considers both cases. This is represented as multiple, equally possible deterministic states.
-// Failed requests fork the possible states, while successful requests merge and filter them.
+// An unknown/error response doesn't inform whether the request was persisted or not, nor when it may take effect.
+// Failed mutating requests are recorded in pending without eagerly forking states; non-error responses lazily
+// close states under pending writes up to the response's revision bound before stepping.
 var NonDeterministicModel = func(keys []string) porcupine.Model {
 	return porcupine.Model{
 		Init: func() any {
@@ -149,9 +150,18 @@ func apply(ctx context.Context, states []nonDeterministicState, request EtcdRequ
 		return false, nil
 	}
 	var newStates []nonDeterministicState
-	switch {
-	case response.Error != "":
+	if response.Error != "" {
 		newStates = applyFailedRequest(ctx, states, request)
+		if ctx.Err() != nil {
+			return false, nil
+		}
+		return len(newStates) > 0, newStates
+	}
+	states = closure(ctx, states, maxRev(response))
+	if ctx.Err() != nil {
+		return false, nil
+	}
+	switch {
 	case response.Persisted && response.PersistedRevision == 0:
 		newStates = applyPersistedRequest(ctx, states, request)
 	case response.Persisted && response.PersistedRevision != 0:
@@ -165,27 +175,20 @@ func apply(ctx context.Context, states []nonDeterministicState, request EtcdRequ
 	return len(newStates) > 0, newStates
 }
 
-// applyFailedRequest returns both the original states and states with applied request. It considers both cases, request was persisted and request was lost.
+// applyFailedRequest records a potentially mutating failed request as pending without eagerly forking states.
 func applyFailedRequest(ctx context.Context, states []nonDeterministicState, request EtcdRequest) []nonDeterministicState {
 	if ctx.Err() != nil {
 		return nil
 	}
-	newStates := make([]nonDeterministicState, 0, len(states)*2)
+	if !mayMutate(request) {
+		return states
+	}
+	newStates := make([]nonDeterministicState, 0, len(states))
 	for _, s := range states {
 		if ctx.Err() != nil {
 			return nil
 		}
-		newStates = append(newStates, s)
-		newState, _ := s.state.Step(request)
-		if ctx.Err() != nil {
-			return nil
-		}
-		if !newState.Equal(s.state) {
-			if ctx.Err() != nil {
-				return nil
-			}
-			newStates = append(newStates, nonDeterministicState{state: newState, pending: s.pending})
-		}
+		newStates = addState(newStates, nonDeterministicState{state: s.state, pending: insertPending(s.pending, request)})
 	}
 	return newStates
 }
@@ -201,7 +204,7 @@ func applyPersistedRequest(ctx context.Context, states []nonDeterministicState, 
 			return nil
 		}
 		newState, _ := s.state.Step(request)
-		newStates = append(newStates, nonDeterministicState{state: newState, pending: s.pending})
+		newStates = addState(newStates, nonDeterministicState{state: newState, pending: s.pending})
 	}
 	return newStates
 }
@@ -218,7 +221,7 @@ func applyPersistedRequestWithRevision(ctx context.Context, states []nonDetermin
 		}
 		newState, modelResponse := s.state.Step(request)
 		if modelResponse.Revision == responseRevision {
-			newStates = append(newStates, nonDeterministicState{state: newState, pending: s.pending})
+			newStates = addState(newStates, nonDeterministicState{state: newState, pending: s.pending})
 		}
 	}
 	return newStates
@@ -236,8 +239,105 @@ func applyRequestWithResponse(ctx context.Context, states []nonDeterministicStat
 		}
 		newState, modelResponse := s.state.Step(request)
 		if Match(modelResponse, MaybeEtcdResponse{EtcdResponse: response}) {
-			newStates = append(newStates, nonDeterministicState{state: newState, pending: s.pending})
+			newStates = addState(newStates, nonDeterministicState{state: newState, pending: s.pending})
 		}
 	}
 	return newStates
+}
+
+// closure computes every state reachable from states by applying any subset/order of
+// pending writes whose resulting revision does not exceed max.
+func closure(ctx context.Context, states []nonDeterministicState, max int64) []nonDeterministicState {
+	out := make([]nonDeterministicState, 0, len(states))
+	work := slices.Clone(states)
+	for len(work) > 0 {
+		if ctx.Err() != nil {
+			return nil
+		}
+		s := work[len(work)-1]
+		work = work[:len(work)-1]
+		n := len(out)
+		out = addState(out, s)
+		if len(out) == n {
+			continue
+		}
+		for i, w := range s.pending {
+			if ctx.Err() != nil {
+				return nil
+			}
+			nextState, _ := s.state.Step(w)
+			// Skip no-op applications: {s.state, pending\{w}} is subsumed by {s.state, pending}.
+			if nextState.Revision <= max && !nextState.Equal(s.state) {
+				work = append(work, nonDeterministicState{
+					state:   nextState,
+					pending: removePendingAt(s.pending, i),
+				})
+			}
+		}
+	}
+	return out
+}
+
+// maxRev returns the highest store revision a state may be at before stepping response.
+func maxRev(response MaybeEtcdResponse) int64 {
+	if response.Persisted {
+		if response.PersistedRevision > 0 {
+			return response.PersistedRevision
+		}
+		return math.MaxInt64
+	}
+	if response.ClientError != "" || response.Revision <= 0 {
+		return math.MaxInt64
+	}
+	return response.Revision
+}
+
+func mayMutate(req EtcdRequest) bool {
+	switch req.Type {
+	case Range, Defragment:
+		return false
+	case Txn:
+		if req.Txn == nil {
+			return false
+		}
+		for _, op := range req.Txn.OperationsOnSuccess {
+			if op.Type != RangeOperation {
+				return true
+			}
+		}
+		for _, op := range req.Txn.OperationsOnFailure {
+			if op.Type != RangeOperation {
+				return true
+			}
+		}
+		return false
+	case LeaseGrant:
+		return req.LeaseGrant != nil && req.LeaseGrant.LeaseID != 0
+	case LeaseRevoke, Compact:
+		return true
+	default:
+		panic(fmt.Sprintf("Unknown request type: %v", req.Type))
+	}
+}
+
+func addState(states []nonDeterministicState, s nonDeterministicState) []nonDeterministicState {
+	idx, found := slices.BinarySearchFunc(states, s, compareNonDeterministicStates)
+	if found {
+		return states
+	}
+	return slices.Insert(states, idx, s)
+}
+
+func insertPending(pending []EtcdRequest, req EtcdRequest) []EtcdRequest {
+	idx, _ := slices.BinarySearchFunc(pending, req, EtcdRequest.compare)
+	out := make([]EtcdRequest, 0, len(pending)+1)
+	out = append(out, pending[:idx]...)
+	out = append(out, req)
+	return append(out, pending[idx:]...)
+}
+
+func removePendingAt(pending []EtcdRequest, i int) []EtcdRequest {
+	out := make([]EtcdRequest, 0, len(pending)-1)
+	out = append(out, pending[:i]...)
+	return append(out, pending[i+1:]...)
 }
