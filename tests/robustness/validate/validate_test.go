@@ -16,6 +16,7 @@
 package validate
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
 
+	"go.etcd.io/etcd/server/v3/storage/mvcc"
 	"go.etcd.io/etcd/tests/v3/framework/testutils"
 	"go.etcd.io/etcd/tests/v3/robustness/model"
 	"go.etcd.io/etcd/tests/v3/robustness/report"
@@ -170,6 +172,161 @@ func TestValidateAndReturnVisualize(t *testing.T) {
 			},
 			persistedRequests: []model.EtcdRequest{putRequest("key", "value")},
 			expectError:       "watch: Failure: broke Reliable",
+		},
+		{
+			name: "Late failed Put applies after intermediate get",
+			reports: []report.ClientReport{
+				{
+					KeyValue: []porcupine.Operation{
+						{ClientId: 0, Input: getRequest("key"), Call: 100, Output: getResponse(1), Return: 200},
+						{ClientId: 0, Input: putRequest("key", "v1"), Call: 300, Output: errorResponse(errors.New("timeout")), Return: 400},
+					},
+				},
+				{
+					KeyValue: []porcupine.Operation{
+						{ClientId: 1, Input: getRequest("key"), Call: 500, Output: getResponse(1), Return: 600},
+						{ClientId: 1, Input: getRequest("key"), Call: 700, Output: getValueResponse(2, "key", "v1", 2, 1), Return: 800},
+					},
+				},
+			},
+		},
+		{
+			name: "Late failed Delete applies after intermediate get",
+			reports: []report.ClientReport{
+				{
+					KeyValue: []porcupine.Operation{
+						{ClientId: 0, Input: getRequest("key"), Call: 100, Output: getResponse(1), Return: 200},
+						{ClientId: 0, Input: putRequest("key", "v1"), Call: 300, Output: txnResponse(2, model.EtcdOperationResult{}), Return: 400},
+						{ClientId: 0, Input: deleteRequest("key"), Call: 500, Output: errorResponse(errors.New("timeout")), Return: 600},
+					},
+				},
+				{
+					KeyValue: []porcupine.Operation{
+						{ClientId: 1, Input: getRequest("key"), Call: 700, Output: getValueResponse(2, "key", "v1", 2, 1), Return: 800},
+						{ClientId: 1, Input: getRequest("key"), Call: 900, Output: getResponse(3), Return: 1000},
+					},
+				},
+			},
+		},
+		{
+			name: "Late failed Txn applies after intermediate get",
+			reports: []report.ClientReport{
+				{
+					KeyValue: []porcupine.Operation{
+						{ClientId: 0, Input: getRequest("key"), Call: 100, Output: getResponse(1), Return: 200},
+						{ClientId: 0, Input: putRequest("key", "v1"), Call: 300, Output: txnResponse(2, model.EtcdOperationResult{}), Return: 400},
+						{
+							ClientId: 0,
+							Input: model.EtcdRequest{
+								Type: model.Txn,
+								Txn: &model.TxnRequest{
+									Conditions:          []model.EtcdCondition{{Key: "key", ExpectedRevision: 2}},
+									OperationsOnSuccess: []model.EtcdOperation{{Type: model.PutOperation, Put: model.PutOptions{Key: "key", Value: model.ToValueOrHash("v2")}}},
+								},
+							},
+							Call:   500,
+							Output: errorResponse(errors.New("timeout")),
+							Return: 600,
+						},
+					},
+				},
+				{
+					KeyValue: []porcupine.Operation{
+						{ClientId: 1, Input: getRequest("key"), Call: 700, Output: getValueResponse(2, "key", "v1", 2, 1), Return: 800},
+						{ClientId: 1, Input: getRequest("key"), Call: 900, Output: getValueResponse(3, "key", "v2", 3, 2), Return: 1000},
+					},
+				},
+			},
+		},
+		{
+			name: "Late failed LeaseGrant enables subsequent PutWithLease",
+			reports: []report.ClientReport{
+				{
+					KeyValue: []porcupine.Operation{
+						{ClientId: 0, Input: getRequest("key"), Call: 100, Output: getResponse(1), Return: 200},
+						{ClientId: 0, Input: model.EtcdRequest{Type: model.LeaseGrant, LeaseGrant: &model.LeaseGrantRequest{LeaseID: 42}}, Call: 300, Output: errorResponse(errors.New("timeout")), Return: 400},
+					},
+				},
+				{
+					KeyValue: []porcupine.Operation{
+						{ClientId: 1, Input: getRequest("key"), Call: 500, Output: getResponse(1), Return: 600},
+						{ClientId: 1, Input: putRequestWithLease("key", "v1", 42), Call: 700, Output: txnResponse(2, model.EtcdOperationResult{}), Return: 800},
+					},
+				},
+			},
+		},
+		{
+			name: "Late failed LeaseRevoke deletes leased key after intermediate get",
+			reports: []report.ClientReport{
+				{
+					KeyValue: []porcupine.Operation{
+						{ClientId: 0, Input: getRequest("key"), Call: 100, Output: getResponse(1), Return: 200},
+						{ClientId: 0, Input: model.EtcdRequest{Type: model.LeaseGrant, LeaseGrant: &model.LeaseGrantRequest{LeaseID: 42}}, Call: 300, Output: model.MaybeEtcdResponse{EtcdResponse: model.EtcdResponse{Revision: 1, LeaseGrant: &model.LeaseGrantResponse{}}}, Return: 400},
+						{ClientId: 0, Input: putRequestWithLease("key", "v1", 42), Call: 500, Output: txnResponse(2, model.EtcdOperationResult{}), Return: 600},
+						{ClientId: 0, Input: model.EtcdRequest{Type: model.LeaseRevoke, LeaseRevoke: &model.LeaseRevokeRequest{LeaseID: 42}}, Call: 700, Output: errorResponse(errors.New("timeout")), Return: 800},
+					},
+				},
+				{
+					KeyValue: []porcupine.Operation{
+						{ClientId: 1, Input: getRequest("key"), Call: 900, Output: getValueResponse(2, "key", "v1", 2, 1), Return: 1000},
+						{ClientId: 1, Input: getRequest("key"), Call: 1100, Output: getResponse(3), Return: 1200},
+					},
+				},
+			},
+		},
+		{
+			name: "Late failed Compact causes subsequent stale get to return ErrCompacted",
+			reports: []report.ClientReport{
+				{
+					KeyValue: []porcupine.Operation{
+						{ClientId: 0, Input: getRequest("key"), Call: 100, Output: getResponse(1), Return: 200},
+						{ClientId: 0, Input: putRequest("key", "v1"), Call: 300, Output: txnResponse(2, model.EtcdOperationResult{}), Return: 400},
+						{ClientId: 0, Input: putRequest("key", "v2"), Call: 500, Output: txnResponse(3, model.EtcdOperationResult{}), Return: 600},
+						{ClientId: 0, Input: compactRequest(3), Call: 700, Output: errorResponse(errors.New("timeout")), Return: 800},
+					},
+				},
+				{
+					KeyValue: []porcupine.Operation{
+						{ClientId: 1, Input: rangeRequest("key", "", 2, 0), Call: 900, Output: getValueResponse(3, "key", "v1", 2, 1), Return: 1000},
+						{ClientId: 1, Input: rangeRequest("key", "", 2, 0), Call: 1100, Output: model.MaybeEtcdResponse{EtcdResponse: model.EtcdResponse{ClientError: mvcc.ErrCompacted.Error()}}, Return: 1200},
+					},
+				},
+			},
+		},
+		{
+			name: "Compact with ErrFutureRev and ErrCompacted after failed Put",
+			reports: []report.ClientReport{
+				{
+					KeyValue: []porcupine.Operation{
+						{ClientId: 0, Input: getRequest("key"), Call: 100, Output: getResponse(1), Return: 200},
+						{ClientId: 0, Input: putRequest("key", "v1"), Call: 300, Output: errorResponse(errors.New("timeout")), Return: 400},
+					},
+				},
+				{
+					KeyValue: []porcupine.Operation{
+						{ClientId: 1, Input: compactRequest(5), Call: 500, Output: model.MaybeEtcdResponse{EtcdResponse: model.EtcdResponse{ClientError: mvcc.ErrFutureRev.Error()}}, Return: 600},
+						{ClientId: 1, Input: compactRequest(2), Call: 700, Output: model.MaybeEtcdResponse{EtcdResponse: model.EtcdResponse{Compact: &model.CompactResponse{}, Revision: model.RevisionForNonLinearizableResponse}}, Return: 800},
+						{ClientId: 1, Input: compactRequest(2), Call: 900, Output: model.MaybeEtcdResponse{EtcdResponse: model.EtcdResponse{ClientError: mvcc.ErrCompacted.Error()}}, Return: 1000},
+					},
+				},
+			},
+		},
+		{
+			name: "Failed Put cannot take effect twice",
+			reports: []report.ClientReport{
+				{
+					KeyValue: []porcupine.Operation{
+						{ClientId: 0, Input: getRequest("key"), Call: 100, Output: getResponse(1), Return: 200},
+						{ClientId: 0, Input: putRequest("key", "v1"), Call: 300, Output: errorResponse(errors.New("timeout")), Return: 400},
+					},
+				},
+				{
+					KeyValue: []porcupine.Operation{
+						{ClientId: 1, Input: getRequest("key"), Call: 500, Output: getValueResponse(3, "key", "v1", 3, 2), Return: 600},
+					},
+				},
+			},
+			expectError: "illegal",
 		},
 	}
 	for _, tc := range tcs {
@@ -2111,6 +2268,27 @@ func getRequest(key string) model.EtcdRequest {
 
 func getResponse(rev int64) model.MaybeEtcdResponse {
 	return model.MaybeEtcdResponse{EtcdResponse: model.EtcdResponse{Revision: rev, Range: &model.RangeResponse{KVs: []model.KeyValue{}}}}
+}
+
+func getValueResponse(rev int64, key, value string, modRev, version int64) model.MaybeEtcdResponse {
+	return model.MaybeEtcdResponse{
+		EtcdResponse: model.EtcdResponse{
+			Revision: rev,
+			Range: &model.RangeResponse{
+				KVs: []model.KeyValue{
+					{
+						Key: key,
+						ValueRevision: model.ValueRevision{
+							Value:       model.ToValueOrHash(value),
+							ModRevision: modRev,
+							Version:     version,
+						},
+					},
+				},
+				Count: 1,
+			},
+		},
+	}
 }
 
 func putRequest(key, value string) model.EtcdRequest {
