@@ -5,6 +5,10 @@ Previous change logs can be found at [CHANGELOG-3.4](https://github.com/etcd-io/
 
 ## v3.5.38 (TBC)
 
+### etcd server
+
+- Document [in the `--experimental-bootstrap-defrag-threshold-megabytes` help text that the space it reclaims may be lost if the member later resumes from a snapshot sent by the leader](https://github.com/etcd-io/etcd/pull/23140)
+
 ---
 
 ## v3.5.37 (2026-12-15)
