@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
 	"google.golang.org/protobuf/proto"
@@ -100,21 +101,21 @@ func TestStorePut(t *testing.T) {
 			Revision{Main: 2},
 		},
 		{
-			Revision{Main: 1, Sub: 1},
+			Revision{Main: 2},
 			indexGetResp{Revision{Main: 2}, Revision{Main: 2}, 1, nil},
 			&rangeResp{[][]byte{newTestRevBytes(Revision{Main: 2, Sub: 1})}, [][]byte{kvb}},
 
-			Revision{Main: 2},
-			newTestRevBytes(Revision{Main: 2}),
+			Revision{Main: 3},
+			newTestRevBytes(Revision{Main: 3}),
 			&mvccpb.KeyValue{
 				Key:            []byte("foo"),
 				Value:          []byte("bar"),
 				CreateRevision: 2,
-				ModRevision:    2,
+				ModRevision:    3,
 				Version:        2,
 				Lease:          2,
 			},
-			Revision{Main: 2},
+			Revision{Main: 3},
 		},
 		{
 			Revision{Main: 2},
@@ -166,7 +167,7 @@ func TestStorePut(t *testing.T) {
 			t.Errorf("#%d: tx action = %+v, want %+v", i, g, wact)
 		}
 		wact = []testutil.Action{
-			{Name: "get", Params: []any{[]byte("foo"), tt.wputrev.Main}},
+			{Name: "get", Params: []any{[]byte("foo"), tt.rev.Main}},
 			{Name: "put", Params: []any{[]byte("foo"), tt.wputrev}},
 		}
 		if g := fi.Action(); !reflect.DeepEqual(g, wact) {
@@ -375,10 +376,10 @@ func TestStoreRestore(t *testing.T) {
 	lg := zaptest.NewLogger(t)
 	s := newFakeStore(lg)
 	b := s.b.(*fakeBackend)
-	fi := s.kvindex.(*fakeIndex)
+	s.kvindex = newTreeIndex(lg)
 	defer s.Close()
 
-	putkey := newTestRevBytes(Revision{Main: 3})
+	putkey := newTestRevBytes(Revision{Main: 4})
 	putkv := mvccpb.KeyValue{
 		Key:            []byte("foo"),
 		Value:          []byte("bar"),
@@ -421,18 +422,15 @@ func TestStoreRestore(t *testing.T) {
 		t.Errorf("tx actions = %+v, want %+v", g, wact)
 	}
 
-	gens := []generation{
-		{created: Revision{Main: 4}, ver: 2, revs: []Revision{{Main: 3}, {Main: 5}}},
-		{created: Revision{Main: 0}, ver: 0, revs: nil},
-	}
-	ki := &keyIndex{key: []byte("foo"), modified: Revision{Main: 5}, generations: gens}
-	wact = []testutil.Action{
-		{Name: "keyIndex", Params: []any{ki}},
-		{Name: "insert", Params: []any{ki}},
-	}
-	if g := fi.Action(); !reflect.DeepEqual(g, wact) {
-		t.Errorf("index action = %+v, want %+v", g, wact)
-	}
+	_, _, _, err = s.kvindex.Get([]byte("foo"), 3)
+	require.ErrorIs(t, err, ErrRevisionNotFound)
+	modified, created, version, err := s.kvindex.Get([]byte("foo"), 4)
+	require.NoError(t, err)
+	require.Equal(t, Revision{Main: 4}, modified)
+	require.Equal(t, Revision{Main: 4}, created)
+	require.Equal(t, int64(1), version)
+	_, _, _, err = s.kvindex.Get([]byte("foo"), 5)
+	require.ErrorIs(t, err, ErrRevisionNotFound)
 }
 
 func TestRestoreDelete(t *testing.T) {
@@ -709,6 +707,36 @@ func TestHashKVZeroRevision(t *testing.T) {
 	if hash1 != hash2 {
 		t.Errorf("hash %d (rev %d) != hash %d (rev 0)", hash1, rev, hash2)
 	}
+}
+
+// TestHashConcurrentWithRestore ensures that Hash does not race with Restore
+// replacing the backend. The race detector reports a failure if it does.
+func TestHashConcurrentWithRestore(t *testing.T) {
+	b, _ := betesting.NewDefaultTmpBackend(t)
+	s := NewStore(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
+	s.Put([]byte("foo"), []byte("bar"), lease.NoLease)
+
+	newBackend, _ := betesting.NewDefaultTmpBackend(t)
+	s2 := NewStore(zaptest.NewLogger(t), newBackend, &lease.FakeLessor{}, StoreConfig{})
+	s2.Put([]byte("foo"), []byte("bar2"), lease.NoLease)
+	s2.Close()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, _, err := s.HashStorage().Hash(); err != nil {
+			t.Error(err)
+		}
+	}()
+	err := s.Restore(newBackend)
+	wg.Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cleanup(s, newBackend)
+	b.Close()
 }
 
 func TestTxnPut(t *testing.T) {
@@ -1084,7 +1112,6 @@ func (i *fakeIndex) Keep(rev int64) map[Revision]struct{} {
 	i.Recorder.Record(testutil.Action{Name: "keep", Params: []any{rev}})
 	return <-i.indexCompactRespc
 }
-func (i *fakeIndex) Equal(b index) bool { return false }
 
 func (i *fakeIndex) Insert(ki *keyIndex) {
 	i.Recorder.Record(testutil.Action{Name: "insert", Params: []any{ki}})

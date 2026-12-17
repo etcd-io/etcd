@@ -1,10 +1,61 @@
 
-
 Previous change logs can be found at [CHANGELOG-3.5](https://github.com/etcd-io/etcd/blob/main/CHANGELOG/CHANGELOG-3.5.md).
 
 ---
 
-## v3.6.16 (TBC)
+## v3.6.18 (TBC)
+
+### etcd server
+
+- Fix [RBAC authorization bypass where a non-nil, zero-length range_end was treated as an open-ended range despite only being authorized for a single key](https://github.com/etcd-io/etcd/pull/22867)
+- [Reduce lease keepalive delays by skipping the read-index wait when Raft detects a loss of leadership](https://github.com/etcd-io/etcd/pull/23100).
+
+### package `client/pkg/v3`
+
+- Fix [peer read and write timeouts not being applied to rafthttp connections](https://github.com/etcd-io/etcd/pull/23080)
+
+### Dependencies
+
+- Bump `github.com/gorilla/websocket` from `v1.5.3` to `v1.5.4-0.20240701034025-d67f41855da4` to address [GO-2026-6278](https://pkg.go.dev/vuln/GO-2026-6278) ([#22934](https://github.com/etcd-io/etcd/pull/22934)).
+- Bump the OpenTelemetry Go API and SDK from `v1.45.0` to `v1.47.0` to address [CVE-2026-128085](https://pkg.go.dev/vuln/GO-2026-6974) and [CVE-2026-128086](https://pkg.go.dev/vuln/GO-2026-6975) ([#22934](https://github.com/etcd-io/etcd/pull/22934)).
+- [Bump bbolt to v1.4.4](https://github.com/etcd-io/etcd/pull/23054).
+- Compile binaries using [go 1.26.12](https://github.com/etcd-io/etcd/pull/23076).
+- [Bump golang.org/x/net from v0.62.0 to v0.64.0 to address CVE-2026-97044, CVE-2026-97047](https://github.com/etcd-io/etcd/pull/23113).
+
+---
+
+## v3.6.17 (2026-11-18)
+
+### etcd server
+
+- Fix [`--force-new-cluster` permanently bricking a member whose backend consistent index is ahead of its WAL](https://github.com/etcd-io/etcd/pull/22686)
+- [Define `alarmStore` as an `atomic.Pointer` to avoid race condition](https://github.com/etcd-io/etcd/pull/22706)
+
+### Dependencies
+
+- Compile binaries using [go 1.26.11](https://github.com/etcd-io/etcd/pull/22819).
+- [Bump github.com/klauspost/compress to v1.20.2](https://github.com/etcd-io/etcd/pull/22819) to resolve [CVE-2026-116591](https://pkg.go.dev/vuln/GO-2026-6865)
+- [Bump golang.org/x/net from v0.61.0 to v0.62.0 to address CVE-2026-78661, CVE-2026-97045](https://github.com/etcd-io/etcd/pull/22854).
+- [Use Debian 13 as base container image](https://github.com/etcd-io/etcd/pull/22668).
+
+---
+
+## v3.6.16 (2026-10-22)
+
+### etcd server
+
+- Fix [data race between `Hash` and `Restore` in the MVCC store](https://github.com/etcd-io/etcd/pull/22637)
+
+### etcdctl
+
+- Fix [etcdctl txn panic with `bad value` when comparing a lease](https://github.com/etcd-io/etcd/pull/22542)
+
+### Dependencies
+
+- Compile binaries using [go 1.26.10](https://github.com/etcd-io/etcd/pull/22631).
+- Bump [go.opentelemetry.io/otel/sdk, go.opentelemetry.io/otel/exporters/otlp/otlptrace and go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc to v1.45.0 to address GO-2026-6505](https://github.com/etcd-io/etcd/pull/22554).
+- Bump [golang.org/x/net to v0.61.0 to address GO-2026-6617, GO-2026-6612, GO-2026-6611 and GO-2026-6603](https://github.com/etcd-io/etcd/pull/22590).
+- Bump [bump github.com/klauspost/compress from v1.17.9 to v1.18.7 to address CVE-2026-63209](https://github.com/etcd-io/etcd/pull/22647).
 
 ---
 
@@ -409,6 +460,7 @@ See [code changes](https://github.com/etcd-io/etcd/compare/v3.5.0...v3.6.0).
 - Package `datadir` was moved to `storage/datadir`
 
 ### Package `raft`
+
 - [Decouple raft from etcd](https://github.com/etcd-io/etcd/issues/14713). Migrated raft to a separate [repository](https://github.com/etcd-io/raft), and renamed raft module to `go.etcd.io/raft/v3`.
 
 ### etcd server
@@ -425,7 +477,7 @@ See [code changes](https://github.com/etcd-io/etcd/compare/v3.5.0...v3.6.0).
 - Add [Protection on maintenance request when auth is enabled](https://github.com/etcd-io/etcd/pull/14663).
 - Graduated [`--experimental-warning-unary-request-duration` to `--warning-unary-request-duration`](https://github.com/etcd-io/etcd/pull/14414). Note the experimental flag is deprecated and will be decommissioned in v3.7.
 - Add [field `hash_revision` into `HashKVResponse`](https://github.com/etcd-io/etcd/pull/14537).
-- Add [`etcd --experimental-snapshot-catch-up-entries`](https://github.com/etcd-io/etcd/pull/15033) flag to configure number of entries for a slow follower to catch up after compacting the raft storage entries and defaults to 5k. 
+- Add [`etcd --experimental-snapshot-catch-up-entries`](https://github.com/etcd-io/etcd/pull/15033) flag to configure number of entries for a slow follower to catch up after compacting the raft storage entries and defaults to 5k.
 - Decreased [`--snapshot-count` default value from 100,000 to 10,000](https://github.com/etcd-io/etcd/pull/15408)
 - Add [`etcd --tls-min-version --tls-max-version`](https://github.com/etcd-io/etcd/pull/15156) to enable support for TLS 1.3.
 - Add [quota to endpoint status response](https://github.com/etcd-io/etcd/pull/17877)
@@ -452,8 +504,9 @@ See [List of metrics](https://etcd.io/docs/latest/metrics/) for all metrics per 
 - Add [`etcd_server_range_duration_seconds`](https://github.com/etcd-io/etcd/pull/17983).
 
 ### Go
+
 - Require [Go 1.23+](https://github.com/etcd-io/etcd/pull/16594).
-- Compile with [Go 1.23+](https://go.dev/doc/devel/release#go1.21.minor). Please refer to [gc-guide](https://go.dev/doc/gc-guide) to configure `GOGC` and `GOMEMLIMIT` properly. 
+- Compile with [Go 1.23+](https://go.dev/doc/devel/release#go1.21.minor). Please refer to [gc-guide](https://go.dev/doc/gc-guide) to configure `GOGC` and `GOMEMLIMIT` properly.
 
 ### Other
 

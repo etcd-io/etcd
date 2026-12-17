@@ -22,11 +22,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
+	"google.golang.org/protobuf/testing/protocmp"
 
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/mvccpb"
 	"go.etcd.io/etcd/pkg/v3/traceutil"
 	"go.etcd.io/etcd/server/v3/lease"
 	betesting "go.etcd.io/etcd/server/v3/storage/backend/testing"
@@ -404,6 +407,60 @@ func TestReadonlyTxnError(t *testing.T) {
 	}
 }
 
+// TestTxnReadOwnRevision checks the values and revisions visible inside a txn
+// before and after it writes two different keys.
+func TestTxnReadOwnRevision(t *testing.T) {
+	b, _ := betesting.NewDefaultTmpBackend(t)
+	defer betesting.Close(t, b)
+	lg := zaptest.NewLogger(t)
+	lessor := &lease.FakeLessor{}
+	s := mvcc.NewStore(lg, b, lessor, mvcc.StoreConfig{})
+	defer s.Close()
+
+	// Put foo at every revision from 2 to 10.
+	for range 9 {
+		s.Put([]byte("foo"), []byte("bar"), lease.NoLease)
+	}
+	require.Equal(t, int64(10), s.Rev())
+
+	req := &pb.TxnRequest{
+		Compare: []*pb.Compare{
+			{
+				Key:         []byte("foo"),
+				Target:      pb.Compare_MOD,
+				Result:      pb.Compare_EQUAL,
+				TargetUnion: &pb.Compare_ModRevision{ModRevision: 10},
+			},
+		},
+		Success: []*pb.RequestOp{
+			rangeOp("foo", "foo3"),
+			putOp("foo2", "bar2"),
+			putOp("foo", "bar1"),
+			rangeOp("foo", "foo3", withSortAscend),
+		},
+	}
+	resp, _, err := Txn(t.Context(), lg, req, false, s, lessor, false)
+	require.NoError(t, err)
+	require.True(t, resp.Succeeded)
+	require.Equal(t, int64(11), resp.Header.Revision)
+	require.Len(t, resp.Responses, 4)
+
+	before := resp.Responses[0].GetResponseRange()
+	require.Equal(t, int64(10), before.GetHeader().GetRevision())
+	wantBefore := []*mvccpb.KeyValue{
+		{Key: []byte("foo"), Value: []byte("bar"), CreateRevision: 2, ModRevision: 10, Version: 9},
+	}
+	require.Empty(t, cmp.Diff(wantBefore, before.Kvs, protocmp.Transform()))
+
+	after := resp.Responses[3].GetResponseRange()
+	require.Equal(t, int64(11), after.GetHeader().GetRevision())
+	wantAfter := []*mvccpb.KeyValue{
+		{Key: []byte("foo"), Value: []byte("bar1"), CreateRevision: 2, ModRevision: 11, Version: 10},
+		{Key: []byte("foo2"), Value: []byte("bar2"), CreateRevision: 11, ModRevision: 11, Version: 1},
+	}
+	require.Empty(t, cmp.Diff(wantAfter, after.Kvs, protocmp.Transform()))
+}
+
 func TestWriteTxnPanicWithoutApply(t *testing.T) {
 	b, bePath := betesting.NewDefaultTmpBackend(t)
 	s := mvcc.NewStore(zaptest.NewLogger(t), b, &lease.FakeLessor{}, mvcc.StoreConfig{})
@@ -459,4 +516,121 @@ func computeFileHash(filePath string) (string, error) {
 		return "", err
 	}
 	return string(h.Sum(nil)), nil
+}
+
+func rangeOp(key, end string, opts ...func(*pb.RangeRequest)) *pb.RequestOp {
+	req := &pb.RangeRequest{Key: []byte(key), RangeEnd: []byte(end)}
+	for _, opt := range opts {
+		opt(req)
+	}
+	return &pb.RequestOp{Request: &pb.RequestOp_RequestRange{RequestRange: req}}
+}
+
+func withSortAscend(r *pb.RangeRequest) {
+	r.SortOrder = pb.RangeRequest_ASCEND
+}
+
+func putOp(key, value string) *pb.RequestOp {
+	req := &pb.PutRequest{Key: []byte(key), Value: []byte(value)}
+	return &pb.RequestOp{Request: &pb.RequestOp_RequestPut{RequestPut: req}}
+}
+
+func TestMkGteRange(t *testing.T) {
+	tests := []struct {
+		name     string
+		rangeEnd []byte
+		want     []byte
+		wantNil  bool
+	}{
+		{name: "nil is a single key", rangeEnd: nil, wantNil: true},
+		{name: "empty non-nil is a single key", rangeEnd: []byte{}, wantNil: true},
+		{name: "zero byte is a >= range", rangeEnd: []byte{0}, want: []byte{}},
+		{name: "regular range end is unchanged", rangeEnd: []byte("zoo"), want: []byte("zoo")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := mkGteRange(tt.rangeEnd)
+			if tt.wantNil {
+				require.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestEmptyRangeEndIsSingleKey ensures that a zero-length but non-nil range end
+// is treated as a single key, the same as a nil range end, instead of being
+// served as an open-ended range. A hand-crafted request can carry such a value
+// on branches whose protobuf decoder keeps a present-but-empty field as []byte{},
+// and an in-process caller can pass one on any branch.
+func TestEmptyRangeEndIsSingleKey(t *testing.T) {
+	b, _ := betesting.NewDefaultTmpBackend(t)
+	defer betesting.Close(t, b)
+	s := mvcc.NewStore(zaptest.NewLogger(t), b, &lease.FakeLessor{}, mvcc.StoreConfig{})
+	defer s.Close()
+
+	// each key's value is its own name so a Compare can tell a single key
+	// from a range
+	for _, k := range []string{"foo", "goo", "zoo"} {
+		s.Put([]byte(k), []byte(k), lease.NoLease)
+	}
+	lg := zaptest.NewLogger(t)
+
+	t.Run("Range", func(t *testing.T) {
+		resp, _, err := Range(t.Context(), lg, s, &pb.RangeRequest{Key: []byte("foo"), RangeEnd: []byte{}}, false)
+		require.NoError(t, err)
+		require.Len(t, resp.Kvs, 1)
+		require.Equal(t, "foo", string(resp.Kvs[0].Key))
+	})
+
+	t.Run("Txn", func(t *testing.T) {
+		req := &pb.TxnRequest{
+			Success: []*pb.RequestOp{
+				{
+					Request: &pb.RequestOp_RequestRange{
+						RequestRange: &pb.RangeRequest{Key: []byte("foo"), RangeEnd: []byte{}},
+					},
+				},
+			},
+		}
+		resp, _, err := Txn(t.Context(), lg, req, false, s, &lease.FakeLessor{}, false)
+		require.NoError(t, err)
+		require.Len(t, resp.Responses, 1)
+		kvs := resp.Responses[0].GetResponseRange().Kvs
+		require.Len(t, kvs, 1)
+		require.Equal(t, "foo", string(kvs[0].Key))
+	})
+
+	t.Run("Compare", func(t *testing.T) {
+		// "foo" == "foo" holds for a single key. If the empty range end were
+		// served as an open-ended range, "goo" and "zoo" would be compared
+		// too and the comparison would fail.
+		req := &pb.TxnRequest{
+			Compare: []*pb.Compare{
+				{
+					Key:         []byte("foo"),
+					RangeEnd:    []byte{},
+					Target:      pb.Compare_VALUE,
+					Result:      pb.Compare_EQUAL,
+					TargetUnion: &pb.Compare_Value{Value: []byte("foo")},
+				},
+			},
+		}
+		resp, _, err := Txn(t.Context(), lg, req, false, s, &lease.FakeLessor{}, false)
+		require.NoError(t, err)
+		require.True(t, resp.Succeeded)
+	})
+
+	// Keep this last: it deletes "foo".
+	t.Run("DeleteRange", func(t *testing.T) {
+		resp, _, err := DeleteRange(t.Context(), lg, s, &pb.DeleteRangeRequest{Key: []byte("foo"), RangeEnd: []byte{}})
+		require.NoError(t, err)
+		require.Equal(t, int64(1), resp.Deleted)
+
+		rresp, _, err := Range(t.Context(), lg, s, &pb.RangeRequest{Key: []byte("goo"), RangeEnd: []byte("zzz")}, false)
+		require.NoError(t, err)
+		require.Len(t, rresp.Kvs, 2)
+	})
 }

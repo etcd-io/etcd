@@ -70,13 +70,17 @@ func Blackhole(ctx context.Context, t *testing.T, member e2e.EtcdProcess, clus *
 	proxy := member.PeerProxy()
 
 	// Blackholing will cause peers to not be able to use streamWriters registered with member
-	// but peer traffic is still possible because member has 'pipeline' with peers
+	// but peer traffic is still possible because member has 'pipeline' with peers.
+	// PauseClose keeps the member's streamWriters open after peers time out and close their
+	// streamReaders, preventing the member from falling back to pipeline requests.
 	// TODO: find a way to stop all traffic
 	t.Logf("Blackholing traffic from and to member %q", member.Config().Name)
+	proxy.PauseClose()
 	proxy.BlackholeTx()
 	proxy.BlackholeRx()
 	defer func() {
 		t.Logf("Traffic restored from and to member %q", member.Config().Name)
+		proxy.UnpauseClose()
 		proxy.UnblackholeTx()
 		proxy.UnblackholeRx()
 	}()

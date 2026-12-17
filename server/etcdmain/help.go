@@ -279,7 +279,7 @@ Features:
   --warning-apply-duration '100ms'
     Warning is generated if requests take more than this duration.
   --bootstrap-defrag-threshold-megabytes
-    Enable the defrag during etcd server bootstrap on condition that it will free at least the provided threshold of disk space. Needs to be set to non-zero value to take effect.
+    Enable the defrag during etcd server bootstrap on condition that it will free at least the provided threshold of disk space. Needs to be set to non-zero value to take effect. Note that the reclaim can be undone if the member resumes via a snapshot from the leader, which carries the leader's fragmentation.
   --max-learners '1'
     Set the max number of learner members allowed in the cluster membership.
   --compaction-sleep-interval

@@ -18,10 +18,17 @@ Previous change logs can be found at [CHANGELOG-3.7](https://github.com/etcd-io/
 ### Package `clientv3`
 
 - [Emit a single resolver update in EtcdManualResolver.Build](https://github.com/etcd-io/etcd/pull/22133) to avoid spurious "operation was canceled" dial warnings.
+- [Add a timeout for concurrent session creation.](https://github.com/etcd-io/etcd/pull/16385)
 
 ### Dependencies
 
+- Move the systemd journal log writer (`logutil.NewJournalWriter`) from `client/pkg/v3` into `server/embed`, so the client packages no longer depend on `github.com/coreos/go-systemd/v22`.
 - Compile binaries using [go 1.26.5](https://github.com/etcd-io/etcd/pull/22062).
+- [Bump bbolt to v1.5.1](https://github.com/etcd-io/etcd/pull/23053).
+
+### Deprecations
+
+- Removed [NewJournalWriter in client/pkg/v3/logutil](https://github.com/etcd-io/etcd/pull/22502), so that `client/pkg/v3` no longer depends on `github.com/coreos/go-systemd/v22`. The function was deprecated in [v3.7.3](https://github.com/etcd-io/etcd/pull/22530).
 
 ### etcdutl
 

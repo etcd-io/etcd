@@ -157,7 +157,7 @@ func (s EtcdState) Step(request EtcdRequest) (EtcdState, MaybeEtcdResponse) {
 }
 
 func (s EtcdState) stepRange(request EtcdRequest) (EtcdState, MaybeEtcdResponse) {
-	if request.Range.Revision == 0 || request.Range.Revision == s.Revision {
+	if request.Range.Revision <= 0 || request.Range.Revision == s.Revision {
 		resp := s.getRange(request.Range.RangeOptions)
 		return s, MaybeEtcdResponse{EtcdResponse: EtcdResponse{Range: &resp, Revision: s.Revision}}
 	}
@@ -170,9 +170,17 @@ func (s EtcdState) stepRange(request EtcdRequest) (EtcdState, MaybeEtcdResponse)
 	return s, MaybeEtcdResponse{Persisted: true, PersistedRevision: s.Revision}
 }
 
+// txnState tracks which slices the current transaction has copied. A false
+// flag means the slice still shares storage with the input state, so setKey
+// must copy it before writing.
+type txnState struct {
+	EtcdState
+	valuesCopied    bool
+	keyLeasesCopied bool
+}
+
 func (s EtcdState) stepTxn(request EtcdRequest) (EtcdState, MaybeEtcdResponse) {
-	// TODO: Avoid copying when TXN only has read operations
-	newState := s.DeepCopy()
+	newState := txnState{EtcdState: s}
 	failure := false
 	for _, cond := range request.Txn.Conditions {
 		val, ok := newState.GetValue(cond.Key)
@@ -213,7 +221,7 @@ func (s EtcdState) stepTxn(request EtcdRequest) (EtcdState, MaybeEtcdResponse) {
 			if val, exists := newState.GetValue(op.Put.Key); exists && val.Version > 0 {
 				ver = val.Version + 1
 			}
-			newState.setValueLease(op.Put.Key, ValueRevision{
+			newState.setKey(op.Put.Key, &ValueRevision{
 				Value:       op.Put.Value,
 				ModRevision: newState.Revision + 1,
 				Version:     ver,
@@ -221,7 +229,7 @@ func (s EtcdState) stepTxn(request EtcdRequest) (EtcdState, MaybeEtcdResponse) {
 			increaseRevision = true
 		case DeleteOperation:
 			if _, ok := newState.GetValue(op.Delete.Key); ok {
-				newState.deleteKey(op.Delete.Key)
+				newState.setKey(op.Delete.Key, nil, nil)
 				increaseRevision = true
 				opResp[i].Deleted = 1
 			}
@@ -232,7 +240,33 @@ func (s EtcdState) stepTxn(request EtcdRequest) (EtcdState, MaybeEtcdResponse) {
 	if increaseRevision {
 		newState.Revision++
 	}
-	return newState, MaybeEtcdResponse{EtcdResponse: EtcdResponse{Txn: &TxnResponse{Failure: failure, Results: opResp}, Revision: newState.Revision}}
+	return newState.EtcdState, MaybeEtcdResponse{EtcdResponse: EtcdResponse{Txn: &TxnResponse{Failure: failure, Results: opResp}, Revision: newState.Revision}}
+}
+
+// setKey updates the transaction's value and lease for a key. Later writes in
+// the same transaction reuse any slice already copied.
+func (s *txnState) setKey(key string, value *ValueRevision, lease *int64) {
+	for i, candidate := range s.Keys {
+		if candidate != key {
+			continue
+		}
+		if !s.valuesCopied {
+			s.KeyValues = slices.Clone(s.KeyValues)
+			s.valuesCopied = true
+		}
+		s.KeyValues[i] = value
+
+		// A write that keeps the same lease can share the parent's lease slice.
+		if !equalPtr(s.KeyLeases[i], lease) {
+			if !s.keyLeasesCopied {
+				s.KeyLeases = slices.Clone(s.KeyLeases)
+				s.keyLeasesCopied = true
+			}
+			s.KeyLeases[i] = lease
+		}
+		return
+	}
+	panic(fmt.Sprintf("couldn't find key %s in EtcdState (keys %v)", key, s.Keys))
 }
 
 func (s EtcdState) stepLeaseGrant(request EtcdRequest) (EtcdState, MaybeEtcdResponse) {
@@ -241,8 +275,10 @@ func (s EtcdState) stepLeaseGrant(request EtcdRequest) (EtcdState, MaybeEtcdResp
 	if request.LeaseGrant.LeaseID == 0 {
 		return newState, MaybeEtcdResponse{EtcdResponse: EtcdResponse{Revision: newState.Revision, LeaseGrant: &LeaseGrantResponse{}}}
 	}
-	newState.Leases = append(newState.Leases, request.LeaseGrant.LeaseID)
-	sort.Slice(newState.Leases, func(i, j int) bool { return newState.Leases[i] < newState.Leases[j] })
+	if !newState.leaseExists(request.LeaseGrant.LeaseID) {
+		newState.Leases = append(newState.Leases, request.LeaseGrant.LeaseID)
+		sort.Slice(newState.Leases, func(i, j int) bool { return newState.Leases[i] < newState.Leases[j] })
+	}
 	return newState, MaybeEtcdResponse{EtcdResponse: EtcdResponse{Revision: newState.Revision, LeaseGrant: &LeaseGrantResponse{}}}
 }
 
@@ -295,7 +331,7 @@ func (s EtcdState) getRange(options RangeOptions) RangeResponse {
 				continue
 			}
 			k := s.Keys[i]
-			if k >= options.Start && k < options.End {
+			if k >= options.Start && (options.End == "\x00" || k < options.End) {
 				kv := KeyValue{Key: k, ValueRevision: *v}
 				if options.KeysOnly {
 					kv.ValueRevision.Value = ValueOrHash{}
@@ -314,10 +350,14 @@ func (s EtcdState) getRange(options RangeOptions) RangeResponse {
 	} else {
 		value, ok := s.GetValue(options.Start)
 		if ok {
-			response.KVs = append(response.KVs, KeyValue{
+			kv := KeyValue{
 				Key:           options.Start,
 				ValueRevision: *value,
-			})
+			}
+			if options.KeysOnly {
+				kv.ValueRevision.Value = ValueOrHash{}
+			}
+			response.KVs = append(response.KVs, kv)
 			response.Count = 1
 		}
 	}
@@ -364,28 +404,6 @@ func (s EtcdState) leaseExists(lease int64) bool {
 		}
 	}
 	return false
-}
-
-func (s EtcdState) setValueLease(key string, val ValueRevision, lease *int64) {
-	for i, k := range s.Keys {
-		if k == key {
-			s.KeyValues[i] = &val
-			s.KeyLeases[i] = lease
-			return
-		}
-	}
-	panic(fmt.Sprintf("couldn't find key %s in EtcdState (%v) when calling setValue", key, s.Keys))
-}
-
-func (s EtcdState) deleteKey(key string) {
-	for i, k := range s.Keys {
-		if k == key {
-			s.KeyValues[i] = nil
-			s.KeyLeases[i] = nil
-			return
-		}
-	}
-	panic(fmt.Sprintf("couldn't find key %s in EtcdState (%v) when calling setValue", key, s.Keys))
 }
 
 func (s EtcdState) leaseKeys(leaseID int64) []string {

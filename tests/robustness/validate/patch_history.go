@@ -114,11 +114,16 @@ func patchOperations(
 		if request.Type == model.Compact {
 			kv := model.CompactRequest{Revision: request.Compact.Revision}
 			if arg, ok := compactArgs[kv]; ok && arg.clientCount == 1 {
-				if arg.persistedCount == 0 && resp.Error != "" {
-					// the failed compact should be dropped
-					continue
-				}
-				if arg.returnTime > 0 {
+				if resp.Error != "" {
+					if arg.persistedCount == 0 {
+						// the failed compact should be dropped
+						continue
+					}
+					op.Output = model.MaybeEtcdResponse{Persisted: true}
+					if arg.returnTime > 0 {
+						op.Return = min(op.Return, arg.returnTime)
+					}
+				} else if arg.returnTime > 0 {
 					op.Return = min(op.Return, arg.returnTime)
 				}
 			}
@@ -133,6 +138,7 @@ func patchOperations(
 		}
 		var txnRevision int64
 		var persisted bool
+		var provenPersisted bool
 		for _, etcdOp := range request.Txn.AllOperations() {
 			switch etcdOp.Type {
 			case model.PutOperation:
@@ -146,6 +152,9 @@ func patchOperations(
 				}
 				if arg.clientCount != 1 {
 					continue
+				}
+				if arg.persistedCount > 0 {
+					provenPersisted = true
 				}
 				if arg.revision > 0 {
 					txnRevision = arg.revision
@@ -165,6 +174,9 @@ func patchOperations(
 				if arg.clientCount != 1 {
 					continue
 				}
+				if arg.persistedCount > 0 {
+					provenPersisted = true
+				}
 				if arg.revision > 0 {
 					txnRevision = arg.revision
 				}
@@ -176,11 +188,12 @@ func patchOperations(
 				panic(fmt.Sprintf("unknown operation type %q", etcdOp.Type))
 			}
 		}
-		if isUniqueTxn(request.Txn, putArgs, delArgs) {
-			if !persisted {
-				// Remove non persisted operations
-				continue
-			}
+		uniqueTxn := isUniqueTxn(request.Txn, putArgs, delArgs)
+		if uniqueTxn && !persisted {
+			// Remove non persisted operations
+			continue
+		}
+		if (uniqueTxn && persisted) || provenPersisted {
 			if txnRevision != 0 {
 				op.Output = model.MaybeEtcdResponse{Persisted: true, PersistedRevision: txnRevision}
 			} else {

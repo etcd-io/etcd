@@ -36,6 +36,15 @@
 		]
 	},
 	{
+		"project": "github.com/antithesishq/antithesis-sdk-go/internal/json",
+		"licenses": [
+			{
+				"type": "BSD 3-clause \"New\" or \"Revised\" License",
+				"confidence": 0.9663865546218487
+			}
+		]
+	},
+	{
 		"project": "github.com/beorn7/perks/quantile",
 		"licenses": [
 			{
@@ -54,7 +63,7 @@
 		]
 	},
 	{
-		"project": "github.com/cenkalti/backoff/v5",
+		"project": "github.com/cenkalti/backoff/v7",
 		"licenses": [
 			{
 				"type": "MIT License",
@@ -311,6 +320,15 @@
 			{
 				"type": "MIT License",
 				"confidence": 0.9891304347826086
+			}
+		]
+	},
+	{
+		"project": "github.com/pandatix/go-abnf",
+		"licenses": [
+			{
+				"type": "MIT License",
+				"confidence": 1
 			}
 		]
 	},
@@ -604,6 +622,15 @@
 	},
 	{
 		"project": "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc",
+		"licenses": [
+			{
+				"type": "Apache License 2.0",
+				"confidence": 0.9647812166488794
+			}
+		]
+	},
+	{
+		"project": "go.opentelemetry.io/otel/log",
 		"licenses": [
 			{
 				"type": "Apache License 2.0",
