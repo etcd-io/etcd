@@ -215,4 +215,4 @@ The table below shows which Kubernetes releases are tested with each etcd minor 
 |---------------|------------------------|
 | 3.5.x         | v1.33 and old versions |
 | 3.6.x         | v1.34 - v1.36          |
-| 3.7.x         | v1.37                  |
+| 3.7.x         | v1.37 - latest         |
