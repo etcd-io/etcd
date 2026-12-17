@@ -3,16 +3,22 @@ Previous change logs can be found at [CHANGELOG-3.5](https://github.com/etcd-io/
 
 ---
 
-## v3.6.18 (TBC)
+## v3.6.19 (TBC)
+
+---
+
+## v3.6.18 (2026-12-15)
 
 ### etcd server
 
 - Fix [RBAC authorization bypass where a non-nil, zero-length range_end was treated as an open-ended range despite only being authorized for a single key](https://github.com/etcd-io/etcd/pull/22867)
 - [Reduce lease keepalive delays by skipping the read-index wait when Raft detects a loss of leadership](https://github.com/etcd-io/etcd/pull/23100).
+- [Sync database directory after defrag rename](https://github.com/etcd-io/etcd/pull/23097).
 
 ### package `client/pkg/v3`
 
 - Fix [peer read and write timeouts not being applied to rafthttp connections](https://github.com/etcd-io/etcd/pull/23080)
+- Fix [handle hosts without ports or with schemes in SelfCert](https://github.com/etcd-io/etcd/pull/23015).
 
 ### Dependencies
 
