@@ -248,6 +248,16 @@ func applyRequestWithResponse(ctx context.Context, states []nonDeterministicStat
 // closure computes every state reachable from states by applying any subset/order of
 // pending writes whose resulting revision does not exceed max.
 func closure(ctx context.Context, states []nonDeterministicState, max int64) []nonDeterministicState {
+	hasPending := false
+	for _, s := range states {
+		if len(s.pending) > 0 {
+			hasPending = true
+			break
+		}
+	}
+	if !hasPending {
+		return states
+	}
 	out := make([]nonDeterministicState, 0, len(states))
 	work := slices.Clone(states)
 	for len(work) > 0 {
@@ -264,6 +274,10 @@ func closure(ctx context.Context, states []nonDeterministicState, max int64) []n
 		for i, w := range s.pending {
 			if ctx.Err() != nil {
 				return nil
+			}
+			// Avoid Step/copy when w is guaranteed to exceed max.
+			if s.state.Revision >= max && alwaysIncreasesRevision(w) {
+				continue
 			}
 			nextState, _ := s.state.Step(w)
 			// Skip no-op applications: {s.state, pending\{w}} is subsumed by {s.state, pending}.
@@ -318,6 +332,20 @@ func mayMutate(req EtcdRequest) bool {
 	default:
 		panic(fmt.Sprintf("Unknown request type: %v", req.Type))
 	}
+}
+
+// alwaysIncreasesRevision reports whether req is guaranteed to increment EtcdState.Revision
+// regardless of the pre-state (unconditional Txn containing a non-leased Put).
+func alwaysIncreasesRevision(req EtcdRequest) bool {
+	if req.Type != Txn || req.Txn == nil || len(req.Txn.Conditions) > 0 {
+		return false
+	}
+	for _, op := range req.Txn.OperationsOnSuccess {
+		if op.Type == PutOperation && op.Put.LeaseID == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func addState(states []nonDeterministicState, s nonDeterministicState) []nonDeterministicState {
