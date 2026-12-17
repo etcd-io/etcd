@@ -335,9 +335,9 @@ func TestModelNonDeterministic(t *testing.T) {
 				if ok != !op.expectFailure {
 					t.Logf("state: %v", state)
 					t.Errorf("Unexpected operation result, expect: %v, got: %v, operation: %s", !op.expectFailure, ok, model.DescribeOperation(op.req, op.resp))
-					loadedState := state.(nonDeterministicState)
+					loadedState := state.([]nonDeterministicState)
 					for i, s := range loadedState {
-						_, resp := s.Step(op.req)
+						_, resp := s.state.Step(op.req)
 						t.Errorf("For state %d, response diff: %s", i, cmp.Diff(op.resp, resp))
 					}
 					break
