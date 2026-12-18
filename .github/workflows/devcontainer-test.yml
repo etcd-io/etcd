@@ -9,7 +9,7 @@ jobs:
   test-devcontainer:
     runs-on: ubuntu-latest
     container:
-      image: mcr.microsoft.com/devcontainers/go:1.26-bookworm
+      image: mcr.microsoft.com/devcontainers/go:1.27-bookworm
     steps:
       - name: Build project using defined devcontainer
         run: |

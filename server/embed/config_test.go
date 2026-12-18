@@ -16,12 +16,15 @@ package embed
 
 import (
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"net"
 	"net/url"
 	"os"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -668,13 +671,6 @@ func TestLogRotation(t *testing.T) {
 			logRotationConfig: DefaultLogRotationConfig,
 		},
 		{
-			name:              "invalid logger config",
-			logOutputs:        []string{"/tmp/path"},
-			logRotationConfig: `{"maxsize": true}`,
-			wantErr:           true,
-			wantErrMsg:        errors.New("invalid log rotation config: json: cannot unmarshal bool into Go struct field logRotationConfig.Logger.maxsize of type int"),
-		},
-		{
 			name:              "improperly formatted logger config",
 			logOutputs:        []string{"/tmp/path"},
 			logRotationConfig: `{"maxsize": true`,
@@ -704,6 +700,21 @@ func TestLogRotation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLogRotationInvalidMaxSize(t *testing.T) {
+	cfg := NewConfig()
+	cfg.LogOutputs = []string{"/tmp/path"}
+	cfg.EnableLogRotation = true
+	cfg.LogRotationConfigJSON = `{"maxsize": true}`
+
+	err := cfg.Validate()
+	require.ErrorContains(t, err, "invalid log rotation config")
+	typeErr, ok := errors.AsType[*json.UnmarshalTypeError](err)
+	require.True(t, ok)
+	assert.Contains(t, strings.Split(typeErr.Field, "."), "maxsize")
+	assert.Equal(t, "bool", typeErr.Value)
+	assert.Equal(t, reflect.TypeFor[int](), typeErr.Type)
 }
 
 func TestTLSVersionMinMax(t *testing.T) {
