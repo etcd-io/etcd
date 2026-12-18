@@ -89,12 +89,30 @@ function(variables, config) {
       'sum(rate(etcd_network_peer_sent_bytes_total{%s, %s="$cluster"}[$__rate_interval])) by (instance)' % [config.etcd_selector, config.clusterLabel],
     )
     + prometheusQuery.withLegendFormat('{{instance}} peer traffic out'),
-  raftProposals:
+  raftProposalsFailed:
     prometheusQuery.new(
       '$' + variables.datasource.name,
-      'changes(etcd_server_leader_changes_seen_total{%s, %s="$cluster"}[1d])' % [config.etcd_selector, config.clusterLabel],
+      'sum(rate(etcd_server_proposals_failed_total{%s, %s="$cluster"}[$__rate_interval]))' % [config.etcd_selector, config.clusterLabel],
     )
-    + prometheusQuery.withLegendFormat('{{instance}} total leader elections per day'),
+    + prometheusQuery.withLegendFormat('Proposal Failure Rate'),
+  raftProposalsPending:
+    prometheusQuery.new(
+      '$' + variables.datasource.name,
+      'sum(etcd_server_proposals_pending{%s, %s="$cluster"})' % [config.etcd_selector, config.clusterLabel],
+    )
+    + prometheusQuery.withLegendFormat('Proposal Pending Total'),
+  raftProposalsCommitted:
+    prometheusQuery.new(
+      '$' + variables.datasource.name,
+      'sum(rate(etcd_server_proposals_committed_total{%s, %s="$cluster"}[$__rate_interval]))' % [config.etcd_selector, config.clusterLabel],
+    )
+    + prometheusQuery.withLegendFormat('Proposal Commit Rate'),
+  raftProposalsApplied:
+    prometheusQuery.new(
+      '$' + variables.datasource.name,
+      'sum(rate(etcd_server_proposals_applied_total{%s, %s="$cluster"}[$__rate_interval]))' % [config.etcd_selector, config.clusterLabel],
+    )
+    + prometheusQuery.withLegendFormat('Proposal Apply Rate'),
   leaderElections:
     prometheusQuery.new(
       '$' + variables.datasource.name,
