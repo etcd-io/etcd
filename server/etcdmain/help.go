@@ -177,9 +177,9 @@ Security:
   --client-cert-auth 'false'
     Enable client cert authentication.
   --client-cert-file ''
-    Path to an explicit peer client TLS cert file otherwise cert file will be used when client auth is required.
+    Path to an explicit client TLS cert file used by the gRPC gateway when connecting to etcd, otherwise cert file will be used when client auth is required.
   --client-key-file ''
-    Path to an explicit peer client TLS key file otherwise key file will be used when client auth is required.
+    Path to an explicit client TLS key file used by the gRPC gateway when connecting to etcd, otherwise key file will be used when client auth is required.
   --client-crl-file ''
     Path to the client certificate revocation list file.
   --client-cert-allowed-hostname ''
