@@ -24,9 +24,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
 
 	"go.etcd.io/bbolt"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/mvccpb"
 	"go.etcd.io/etcd/server/v3/embed"
 	"go.etcd.io/etcd/server/v3/etcdserver"
 	"go.etcd.io/etcd/server/v3/storage/mvcc"
@@ -257,4 +259,64 @@ func createDB(t *testing.T, generateContent func(*etcdserver.EtcdServer)) string
 	generateContent(etcd.Server)
 
 	return filepath.Join(cfg.Dir, "member", "snap", "db")
+}
+
+func TestSnapshotStatusMissingMetaBucket(t *testing.T) {
+	tcs := []struct {
+		name        string
+		setup       func(t *testing.T, tx *bbolt.Tx) error
+		expectedRev int64
+		expectedKey int
+	}{
+		{
+			name:        "empty db without meta bucket",
+			expectedRev: 0,
+			expectedKey: 0,
+		},
+		{
+			name: "key bucket without meta bucket",
+			setup: func(t *testing.T, tx *bbolt.Tx) error {
+				b, err := tx.CreateBucket(schema.Key.Name())
+				if err != nil {
+					return err
+				}
+				revBytes := mvcc.NewRevBytes()
+				mvcc.RevToBytes(mvcc.Revision{Main: 2}, revBytes)
+				valBytes, err := proto.Marshal(&mvccpb.KeyValue{
+					Key:            []byte("foo"),
+					Value:          []byte("bar"),
+					CreateRevision: 2,
+					ModRevision:    2,
+					Version:        1,
+				})
+				if err != nil {
+					return err
+				}
+				return b.Put(revBytes, valBytes)
+			},
+			expectedRev: 2,
+			expectedKey: 1,
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			dbpath := filepath.Join(t.TempDir(), "db")
+			db, err := bbolt.Open(dbpath, 0o600, nil)
+			require.NoError(t, err)
+			if tc.setup != nil {
+				require.NoError(t, db.Update(func(tx *bbolt.Tx) error {
+					return tc.setup(t, tx)
+				}))
+			}
+			require.NoError(t, db.Close())
+
+			status, err := NewV3(zap.NewNop()).Status(dbpath)
+			require.NoError(t, err)
+			assert.Empty(t, status.Version)
+			assert.Equal(t, tc.expectedRev, status.Revision)
+			assert.Equal(t, tc.expectedKey, status.TotalKey)
+			assert.Positive(t, status.TotalSize)
+		})
+	}
 }

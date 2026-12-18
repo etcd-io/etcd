@@ -46,7 +46,11 @@ func UnsafeReadStorageVersion(tx backend.UnsafeReader) *semver.Version {
 // ReadStorageVersionFromSnapshot loads storage version from given bbolt transaction.
 // Populated since v3.6
 func ReadStorageVersionFromSnapshot(tx *bbolt.Tx) *semver.Version {
-	v := tx.Bucket(Meta.Name()).Get(MetaStorageVersionName)
+	b := tx.Bucket(Meta.Name())
+	if b == nil {
+		return nil
+	}
+	v := b.Get(MetaStorageVersionName)
 	version, err := semver.NewVersion(string(v))
 	if err != nil {
 		return nil
