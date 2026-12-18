@@ -30,6 +30,20 @@ function set_root_dir {
 
 set_root_dir
 
+function detect_host_platform {
+  if [ -z "${OS:-}" ]; then
+    OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+  fi
+
+  if [ -z "${ARCH:-}" ]; then
+    ARCH=$(uname -m)
+
+    if [ "$ARCH" = "arm64" ]; then
+      ARCH="aarch64"
+    fi
+  fi
+}
+
 ####   Discovery of files/packages within a go module #####
 
 # pkgs_in_module [optional:package_pattern]

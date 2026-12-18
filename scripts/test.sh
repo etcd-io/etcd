@@ -81,17 +81,7 @@ if [ -z "${GOARCH:-}" ]; then
   GOARCH=$(go env GOARCH);
 fi
 
-if [ -z "${OS:-}" ]; then
-  OS=$(uname -s | tr '[:upper:]' '[:lower:]')
-fi
-
-if [ -z "${ARCH:-}" ]; then
-  ARCH=$(uname -m)
-
-  if [ "$ARCH" = "arm64" ]; then
-    ARCH="aarch64"
-  fi
-fi
+detect_host_platform
 
 # determine whether target supports race detection
 if [ -z "${RACE:-}" ] ; then

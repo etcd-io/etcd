@@ -21,17 +21,7 @@ source "${ETCD_ROOT_DIR}/scripts/test_lib.sh"
 
 SHELLCHECK_VERSION=${SHELLCHECK_VERSION:-"v0.10.0"}
 
-if [ -z "${OS:-}" ]; then
-  OS=$(uname -s | tr '[:upper:]' '[:lower:]')
-fi
-
-if [ -z "${ARCH:-}" ]; then
-  ARCH=$(uname -m)
-
-  if [ "$ARCH" = "arm64" ]; then
-    ARCH="aarch64"
-  fi
-fi
+detect_host_platform
 
 SHELLCHECK=shellcheck
 if ! tool_exists "shellcheck" "https://github.com/koalaman/shellcheck#installing"; then
