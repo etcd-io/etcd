@@ -143,7 +143,7 @@ type serverWatchStream struct {
 	watchStream mvcc.WatchStream
 	ctrlStream  chan *pb.WatchResponse
 
-	// mu protects progress, prevKV, fragment
+	// mu protects progress, prevKV, fragment, watchAuth
 	mu sync.RWMutex
 	// tracks the watchID that stream might need to send progress to
 	// TODO: combine progress and prevKV into a single struct?
@@ -152,12 +152,20 @@ type serverWatchStream struct {
 	prevKV map[mvcc.WatchID]bool
 	// records fragmented watch IDs
 	fragment map[mvcc.WatchID]bool
+	// tracks range and last verified auth revision per active watch ID
+	watchAuth map[mvcc.WatchID]*watchAuthState
 
 	// closec indicates the stream is closed.
 	closec chan struct{}
 
 	// wg waits for the send loop to complete
 	wg sync.WaitGroup
+}
+
+type watchAuthState struct {
+	key      []byte
+	rangeEnd []byte
+	authRev  uint64
 }
 
 func (ws *watchServer) Watch(stream pb.Watch_WatchServer) (err error) {
@@ -178,9 +186,10 @@ func (ws *watchServer) Watch(stream pb.Watch_WatchServer) (err error) {
 		// chan for sending control response like watcher created and canceled.
 		ctrlStream: make(chan *pb.WatchResponse, ctrlStreamBufLen),
 
-		progress: make(map[mvcc.WatchID]bool),
-		prevKV:   make(map[mvcc.WatchID]bool),
-		fragment: make(map[mvcc.WatchID]bool),
+		progress:  make(map[mvcc.WatchID]bool),
+		prevKV:    make(map[mvcc.WatchID]bool),
+		fragment:  make(map[mvcc.WatchID]bool),
+		watchAuth: make(map[mvcc.WatchID]*watchAuthState),
 
 		closec: make(chan struct{}),
 	}
@@ -234,6 +243,22 @@ func (ws *watchServer) Watch(stream pb.Watch_WatchServer) (err error) {
 	return err
 }
 
+func watchPermissionCancelReason(err error, lg *zap.Logger) string {
+	switch {
+	case errors.Is(err, auth.ErrInvalidAuthToken):
+		return rpctypes.ErrGRPCInvalidAuthToken.Error()
+	case errors.Is(err, auth.ErrAuthOldRevision):
+		return rpctypes.ErrGRPCAuthOldRevision.Error()
+	case errors.Is(err, auth.ErrUserEmpty):
+		return rpctypes.ErrGRPCUserEmpty.Error()
+	default:
+		if !errors.Is(err, auth.ErrPermissionDenied) && lg != nil {
+			lg.Error("unexpected error code", zap.Error(err))
+		}
+		return rpctypes.ErrGRPCPermissionDenied.Error()
+	}
+}
+
 func (sws *serverWatchStream) isWatchPermitted(wcr *pb.WatchCreateRequest) error {
 	authInfo, err := sws.ag.AuthInfoFromCtx(sws.gRPCStream.Context())
 	if err != nil {
@@ -244,6 +269,62 @@ func (sws *serverWatchStream) isWatchPermitted(wcr *pb.WatchCreateRequest) error
 		authInfo = &auth.AuthInfo{}
 	}
 	return sws.ag.AuthStore().IsRangePermitted(authInfo, wcr.Key, wcr.RangeEnd)
+}
+
+func (sws *serverWatchStream) ensureWatchPermitted(wid mvcc.WatchID) error {
+	authStore := sws.ag.AuthStore()
+	if authStore == nil {
+		return nil
+	}
+	currentAuthRev := authStore.Revision()
+
+	sws.mu.RLock()
+	state := sws.watchAuth[wid]
+	if state == nil || state.authRev == currentAuthRev {
+		sws.mu.RUnlock()
+		return nil
+	}
+	key, rangeEnd := state.key, state.rangeEnd
+	sws.mu.RUnlock()
+
+	authInfo, err := sws.ag.AuthInfoFromCtx(sws.gRPCStream.Context())
+	if err != nil {
+		return err
+	}
+	if authInfo == nil {
+		authInfo = &auth.AuthInfo{}
+	} else {
+		copied := *authInfo
+		copied.Revision = currentAuthRev
+		authInfo = &copied
+	}
+	if err := authStore.IsRangePermitted(authInfo, key, rangeEnd); err != nil {
+		return err
+	}
+
+	sws.mu.Lock()
+	if state := sws.watchAuth[wid]; state != nil {
+		state.authRev = currentAuthRev
+	}
+	sws.mu.Unlock()
+	return nil
+}
+
+func (sws *serverWatchStream) cancelWatchOnAuthError(wid mvcc.WatchID, rev int64, permErr error) error {
+	_ = sws.watchStream.Cancel(wid)
+	sws.mu.Lock()
+	delete(sws.progress, wid)
+	delete(sws.prevKV, wid)
+	delete(sws.fragment, wid)
+	delete(sws.watchAuth, wid)
+	sws.mu.Unlock()
+
+	return sws.gRPCStream.Send(&pb.WatchResponse{
+		Header:       sws.newResponseHeader(rev),
+		WatchId:      int64(wid),
+		Canceled:     true,
+		CancelReason: watchPermissionCancelReason(permErr, sws.lg),
+	})
 }
 
 func (sws *serverWatchStream) recvLoop() error {
@@ -286,27 +367,12 @@ func (sws *serverWatchStream) recvLoop() error {
 
 			err := sws.isWatchPermitted(creq)
 			if err != nil {
-				var cancelReason string
-				switch {
-				case errors.Is(err, auth.ErrInvalidAuthToken):
-					cancelReason = rpctypes.ErrGRPCInvalidAuthToken.Error()
-				case errors.Is(err, auth.ErrAuthOldRevision):
-					cancelReason = rpctypes.ErrGRPCAuthOldRevision.Error()
-				case errors.Is(err, auth.ErrUserEmpty):
-					cancelReason = rpctypes.ErrGRPCUserEmpty.Error()
-				default:
-					if !errors.Is(err, auth.ErrPermissionDenied) {
-						sws.lg.Error("unexpected error code", zap.Error(err))
-					}
-					cancelReason = rpctypes.ErrGRPCPermissionDenied.Error()
-				}
-
 				wr := &pb.WatchResponse{
 					Header:       sws.newResponseHeader(sws.watchStream.Rev()),
 					WatchId:      clientv3.InvalidWatchID,
 					Canceled:     true,
 					Created:      true,
-					CancelReason: cancelReason,
+					CancelReason: watchPermissionCancelReason(err, sws.lg),
 				}
 
 				select {
@@ -349,6 +415,13 @@ func (sws *serverWatchStream) recvLoop() error {
 				if creq.Fragment {
 					sws.fragment[id] = true
 				}
+				if sws.ag.AuthStore() != nil {
+					sws.watchAuth[id] = &watchAuthState{
+						key:      creq.Key,
+						rangeEnd: creq.RangeEnd,
+						authRev:  sws.ag.AuthStore().Revision(),
+					}
+				}
 				sws.mu.Unlock()
 			} else {
 				id = clientv3.InvalidWatchID
@@ -389,6 +462,7 @@ func (sws *serverWatchStream) recvLoop() error {
 					delete(sws.progress, mvcc.WatchID(id))
 					delete(sws.prevKV, mvcc.WatchID(id))
 					delete(sws.fragment, mvcc.WatchID(id))
+					delete(sws.watchAuth, mvcc.WatchID(id))
 					sws.mu.Unlock()
 				}
 			}
@@ -474,6 +548,22 @@ func (sws *serverWatchStream) sendLoop() {
 					pending[wresp.WatchID] = wrs
 					continue
 				}
+				if len(evs) > 0 && !canceled {
+					if permErr := sws.ensureWatchPermitted(wresp.WatchID); permErr != nil {
+						delete(ids, wresp.WatchID)
+						delete(pending, wresp.WatchID)
+						if serr := sws.cancelWatchOnAuthError(wresp.WatchID, wresp.Revision, permErr); serr != nil {
+							if isClientCtxErr(sws.gRPCStream.Context().Err(), serr) {
+								sws.lg.Debug("failed to send watch cancel response to gRPC stream", zap.Error(serr))
+							} else {
+								sws.lg.Warn("failed to send watch cancel response to gRPC stream", zap.Error(serr))
+								streamFailures.WithLabelValues("send", "watch").Inc()
+							}
+							return
+						}
+						continue
+					}
+				}
 			}
 
 			mvcc.ReportEventReceived(len(evs))
@@ -538,6 +628,22 @@ func (sws *serverWatchStream) sendLoop() {
 			if c.Created {
 				// flush buffered events
 				ids[wid] = struct{}{}
+				if len(pending[wid]) > 0 {
+					if permErr := sws.ensureWatchPermitted(wid); permErr != nil {
+						delete(ids, wid)
+						delete(pending, wid)
+						if serr := sws.cancelWatchOnAuthError(wid, sws.watchStream.Rev(), permErr); serr != nil {
+							if isClientCtxErr(sws.gRPCStream.Context().Err(), serr) {
+								sws.lg.Debug("failed to send pending watch cancel response to gRPC stream", zap.Error(serr))
+							} else {
+								sws.lg.Warn("failed to send pending watch cancel response to gRPC stream", zap.Error(serr))
+								streamFailures.WithLabelValues("send", "watch").Inc()
+							}
+							return
+						}
+						continue
+					}
+				}
 				for _, v := range pending[wid] {
 					mvcc.ReportEventReceived(len(v.Events))
 					if err := sws.gRPCStream.Send(v); err != nil {
