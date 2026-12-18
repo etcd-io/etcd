@@ -8,7 +8,7 @@
             alert: 'etcdMembersDown',
             expr: |||
               max without (endpoint) (
-                sum without (%(etcd_instance_labels)s) (up{%(etcd_selector)s} == bool 0)
+                (sum without (%(etcd_instance_labels)s) (up{%(etcd_selector)s} == bool 0) > 0)
               or
                 count without (To) (
                   sum without (%(etcd_instance_labels)s) (rate(etcd_network_peer_sent_failures_total{%(etcd_selector)s}[%(network_failure_range)ss])) > 0.01
