@@ -26,9 +26,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
+	"google.golang.org/protobuf/proto"
 
 	bolt "go.etcd.io/bbolt"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
@@ -43,6 +45,7 @@ import (
 	"go.etcd.io/etcd/server/v3/storage/schema"
 	"go.etcd.io/etcd/server/v3/storage/wal"
 	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
+	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 )
 
@@ -357,4 +360,166 @@ func TestBootstrapWALFromSnapshotBackendAheadOfWAL(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, ents2, 4)
 	require.Equal(t, uint64(31), ents2[len(ents2)-1].GetIndex())
+}
+
+func newBootstrapTestConfig(t *testing.T, initialCluster string, newCluster bool) config.ServerConfig {
+	t.Helper()
+	urlsmap, err := types.NewURLsMap(initialCluster)
+	require.NoError(t, err)
+	peerURLs, err := types.NewURLs([]string{"http://localhost:2380"})
+	require.NoError(t, err)
+	clientURLs, err := types.NewURLs([]string{"http://localhost:2379"})
+	require.NoError(t, err)
+
+	return config.ServerConfig{
+		Name:                "node0",
+		DataDir:             t.TempDir(),
+		PeerURLs:            peerURLs,
+		ClientURLs:          clientURLs,
+		InitialPeerURLsMap:  urlsmap,
+		InitialClusterToken: "test-token",
+		NewCluster:          newCluster,
+		TickMs:              100,
+		ElectionTicks:       10,
+		BackendFreelistType: bolt.FreelistArrayType,
+		Logger:              zaptest.NewLogger(t),
+	}
+}
+
+func assertInitialBootstrapWALAndRaftState(t *testing.T, cfg config.ServerConfig, b *bootstrappedServer) {
+	t.Helper()
+
+	expectedIDs := b.cluster.cl.MemberIDs()
+	expectedVoters := make([]uint64, len(expectedIDs))
+	peers := make([]raft.Peer, len(expectedIDs))
+	for i, id := range expectedIDs {
+		expectedVoters[i] = uint64(id)
+		ctx, err := json.Marshal(b.cluster.cl.Member(id))
+		require.NoError(t, err)
+		peers[i] = raft.Peer{ID: uint64(id), Context: ctx}
+	}
+
+	// Compare against Raft's own Bootstrap output to prevent drift.
+	rn, err := raft.NewRawNode(&raft.Config{
+		ID:              uint64(b.cluster.cl.MemberByName(cfg.Name).ID),
+		ElectionTick:    10,
+		HeartbeatTick:   1,
+		Storage:         raft.NewMemoryStorage(),
+		MaxSizePerMsg:   1024,
+		MaxInflightMsgs: 256,
+	})
+	require.NoError(t, err)
+	require.NoError(t, rn.Bootstrap(peers))
+	raftReady := rn.Ready()
+
+	// Verify the published WAL already contains the initial ConfChangeAddNode
+	// entries and committed HardState before b.storage.wal.w.Close() or
+	// raftNode.start() ever runs.
+	w, err := wal.OpenForRead(cfg.Logger, cfg.WALDir(), &walpb.Snapshot{})
+	require.NoError(t, err)
+	defer w.Close()
+
+	_, st, ents, err := w.ReadAll()
+	require.NoError(t, err)
+	require.Equal(t, raftReady.HardState.GetTerm(), st.GetTerm())
+	require.Equal(t, raftReady.HardState.GetVote(), st.GetVote())
+	require.Equal(t, raftReady.HardState.GetCommit(), st.GetCommit())
+	require.Lenf(t, ents, len(raftReady.Entries), "initial bootstrap WAL must persist %d ConfChangeAddNode entries before rename", len(raftReady.Entries))
+	for i, ent := range ents {
+		require.Truef(t, proto.Equal(raftReady.Entries[i], ent), "WAL entry[%d] %v != raft.Bootstrap entry %v", i, ent, raftReady.Entries[i])
+	}
+
+	hs, cs, err := b.raft.storage.InitialState()
+	require.NoError(t, err)
+	require.Equal(t, raftReady.HardState.GetTerm(), hs.GetTerm())
+	require.Equal(t, raftReady.HardState.GetVote(), hs.GetVote())
+	require.Equal(t, raftReady.HardState.GetCommit(), hs.GetCommit())
+	require.Equal(t, expectedVoters, cs.Voters)
+}
+
+func TestBootstrapNewClusterPersistsInitialConfChangeInWAL(t *testing.T) {
+	tests := []struct {
+		name           string
+		initialCluster string
+		verifyRestart  bool
+	}{
+		{
+			name:           "single-node",
+			initialCluster: "node0=http://localhost:2380",
+			verifyRestart:  true,
+		},
+		{
+			name:           "three-node",
+			initialCluster: "node0=http://localhost:2380,node1=http://localhost:2381,node2=http://localhost:2382",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newBootstrapTestConfig(t, tc.initialCluster, true)
+			b, err := bootstrap(cfg)
+			require.NoError(t, err)
+			bClosed := false
+			t.Cleanup(func() {
+				if !bClosed {
+					_ = b.storage.wal.w.Close()
+					b.Close()
+				}
+			})
+			assertInitialBootstrapWALAndRaftState(t, cfg, b)
+
+			if !tc.verifyRestart {
+				return
+			}
+			require.NoError(t, b.storage.wal.w.Close())
+			b.Close()
+			bClosed = true
+
+			b2, err := bootstrap(cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_ = b2.storage.wal.w.Close()
+				b2.Close()
+			})
+			require.True(t, b2.storage.wal.haveWAL)
+			require.Equal(t, uint64(1), b2.storage.wal.st.GetTerm())
+			require.Equal(t, uint64(1), b2.storage.wal.st.GetCommit())
+			require.Len(t, b2.storage.wal.ents, 1)
+
+			n := raft.RestartNode(b2.raft.config)
+			defer n.Stop()
+			select {
+			case rd := <-n.Ready():
+				require.Empty(t, rd.Entries)
+				require.Len(t, rd.CommittedEntries, 1)
+				require.Equal(t, raftpb.EntryConfChange, rd.CommittedEntries[0].GetType())
+				require.Equal(t, uint64(1), rd.CommittedEntries[0].GetIndex())
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for restarted raft node Ready")
+			}
+		})
+	}
+}
+
+func TestBootstrapJoinExistingClusterLeavesInitialWALEmpty(t *testing.T) {
+	cfg := newBootstrapTestConfig(t, "node0=http://localhost:2380", false)
+	cl, err := membership.NewClusterFromURLsMap(cfg.Logger, cfg.InitialClusterToken, cfg.InitialPeerURLsMap)
+	require.NoError(t, err)
+
+	bwal := bootstrapNewWAL(cfg, &bootstrappedCluster{cl: cl})
+	t.Cleanup(func() {
+		_ = bwal.w.Close()
+	})
+	require.Nil(t, bwal.st)
+	require.Nil(t, bwal.ents)
+	require.Nil(t, bwal.snapshot)
+
+	r, err := wal.OpenForRead(cfg.Logger, cfg.WALDir(), &walpb.Snapshot{})
+	require.NoError(t, err)
+	defer r.Close()
+
+	_, st, ents, err := r.ReadAll()
+	require.NoError(t, err)
+	require.Empty(t, ents)
+	require.True(t, raft.IsEmptyHardState(st))
 }
