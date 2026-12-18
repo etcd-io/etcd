@@ -29,6 +29,7 @@ listen-peer-urls: http://localhost:2380
 listen-client-urls: http://localhost:2379
 
 # Maximum number of snapshot files to retain (0 is unlimited).
+# Deprecated in v3.6 and will be decommissioned in v3.8.
 max-snapshots: 5
 
 # Maximum number of wal files to retain (0 is unlimited).
