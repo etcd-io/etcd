@@ -16,14 +16,117 @@ package v3rpc
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"io"
 	"math"
 	"reflect"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zaptest"
 
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
+	"go.etcd.io/etcd/server/v3/auth"
+	"go.etcd.io/etcd/server/v3/etcdserver"
+	"go.etcd.io/etcd/server/v3/lease"
+	betesting "go.etcd.io/etcd/server/v3/storage/backend/testing"
+	"go.etcd.io/etcd/server/v3/storage/mvcc"
+	"go.etcd.io/etcd/server/v3/storage/schema"
 )
+
+func TestWatchCreatedUsesRegistrationRevision(t *testing.T) {
+	const watchID mvcc.WatchID = 1
+	lg := zaptest.NewLogger(t)
+	b, _ := betesting.NewDefaultTmpBackend(t)
+	defer betesting.Close(t, b)
+	kv := mvcc.New(lg, b, &lease.FakeLessor{}, mvcc.StoreConfig{})
+	defer kv.Close()
+	as := auth.NewAuthStore(lg, schema.NewAuthBackend(lg, b), nil, 0)
+	defer as.Close()
+
+	key := []byte("watched")
+	registeredAt := kv.Put(key, []byte("initial"), lease.NoLease)
+	w := kv.NewWatchStream()
+	defer w.Close()
+	s := serverWatchStream{
+		sg: &etcdserver.EtcdServer{},
+		ag: watchRevisionAuth{store: as},
+		gRPCStream: &singleWatchRequest{ctx: t.Context(), request: &pb.WatchRequest{
+			RequestUnion: &pb.WatchRequest_CreateRequest{CreateRequest: &pb.WatchCreateRequest{
+				Key: key, WatchId: int64(watchID), ProgressNotify: true,
+			}},
+		}},
+		watchStream: w,
+		ctrlStream:  make(chan *pb.WatchResponse, 1),
+		progress:    make(map[mvcc.WatchID]bool),
+	}
+
+	// recvLoop records watch options under mu after registration and before
+	// building the Created response. Hold it until both writes have committed.
+	s.mu.Lock()
+	done := make(chan error, 1)
+	go func() { done <- s.recvLoop() }()
+	// Only a registered, synced watcher can acknowledge a progress request.
+	assert.Eventually(t, func() bool {
+		w.RequestProgress(watchID)
+		select {
+		case progress := <-w.Chan():
+			return progress.WatchID == watchID && len(progress.Events) == 0
+		default:
+			return false
+		}
+	}, 5*time.Second, time.Millisecond)
+	writtenAt := kv.Put(key, []byte("updated"), lease.NoLease)
+	kv.Put([]byte("other"), []byte("unrelated"), lease.NoLease)
+	s.mu.Unlock()
+	require.NoError(t, <-done)
+
+	require.Len(t, s.ctrlStream, 1)
+	created := <-s.ctrlStream
+	require.True(t, created.Created)
+	require.False(t, created.Canceled)
+	require.Equal(t, int64(watchID), created.WatchId)
+	require.NotNil(t, created.Header)
+
+	select {
+	case event := <-w.Chan():
+		require.Equal(t, watchID, event.WatchID)
+		require.Len(t, event.Events, 1)
+		require.Equal(t, writtenAt, event.Events[0].Kv.ModRevision)
+		require.Equalf(t, registeredAt, created.Header.Revision,
+			"first watch event at %d, current store revision %d", writtenAt, kv.Rev())
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the matching write")
+	}
+}
+
+type singleWatchRequest struct {
+	pb.Watch_WatchServer
+	ctx     context.Context
+	request *pb.WatchRequest
+}
+
+func (s *singleWatchRequest) Context() context.Context { return s.ctx }
+
+func (s *singleWatchRequest) Recv() (*pb.WatchRequest, error) {
+	if s.request == nil {
+		return nil, io.EOF
+	}
+	req := s.request
+	s.request = nil
+	return req, nil
+}
+
+type watchRevisionAuth struct{ store auth.AuthStore }
+
+func (a watchRevisionAuth) AuthStore() auth.AuthStore { return a.store }
+func (a watchRevisionAuth) AuthInfoFromCtx(ctx context.Context) (*auth.AuthInfo, error) {
+	return a.store.AuthInfoFromCtx(ctx)
+}
 
 func TestSendFragment(t *testing.T) {
 	tt := []struct {
