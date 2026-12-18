@@ -135,7 +135,7 @@ func BenchmarkStoreTxnPut(b *testing.B) {
 }
 
 // benchmarkStoreRestore benchmarks the restore operation
-func benchmarkStoreRestore(revsPerKey int, b *testing.B) {
+func benchmarkStoreRestore(revsPerKey int, b *testing.B, leaseIDs []lease.LeaseID) {
 	be, _ := betesting.NewDefaultTmpBackendWithNopLogger(b)
 	s := NewStore(zap.NewNop(), be, &lease.FakeLessor{}, StoreConfig{})
 	// use closure to capture 's' to pick up the reassignment
@@ -147,9 +147,10 @@ func benchmarkStoreRestore(revsPerKey int, b *testing.B) {
 	vals := createBytesSlice(bytesN, b.N)
 
 	for i := 0; i < b.N; i++ {
+		leaseID := leaseIDs[i%len(leaseIDs)]
 		for j := 0; j < revsPerKey; j++ {
 			txn := s.Write(traceutil.TODO())
-			txn.Put(keys[i], vals[i], lease.NoLease)
+			txn.Put(keys[i], vals[i], leaseID)
 			txn.End()
 		}
 	}
@@ -161,13 +162,25 @@ func benchmarkStoreRestore(revsPerKey int, b *testing.B) {
 }
 
 func BenchmarkStoreRestoreRevs1(b *testing.B) {
-	benchmarkStoreRestore(1, b)
+	benchmarkStoreRestore(1, b, []lease.LeaseID{lease.NoLease})
+}
+
+func BenchmarkStoreRestoreRevs1Leases10(b *testing.B) {
+	benchmarkStoreRestore(1, b, []lease.LeaseID{lease.NoLease, 1, 2, 3, 4, 5, 6, 7, 8, 9})
 }
 
 func BenchmarkStoreRestoreRevs10(b *testing.B) {
-	benchmarkStoreRestore(10, b)
+	benchmarkStoreRestore(10, b, []lease.LeaseID{lease.NoLease})
+}
+
+func BenchmarkStoreRestoreRevs10Leases10(b *testing.B) {
+	benchmarkStoreRestore(10, b, []lease.LeaseID{lease.NoLease, 1, 2, 3, 4, 5, 6, 7, 8, 9})
 }
 
 func BenchmarkStoreRestoreRevs20(b *testing.B) {
-	benchmarkStoreRestore(20, b)
+	benchmarkStoreRestore(20, b, []lease.LeaseID{lease.NoLease})
+}
+
+func BenchmarkStoreRestoreRevs20Leases10(b *testing.B) {
+	benchmarkStoreRestore(20, b, []lease.LeaseID{lease.NoLease, 1, 2, 3, 4, 5, 6, 7, 8, 9})
 }

@@ -352,7 +352,9 @@ func (s *store) restore() error {
 	scheduledCompact, _ := UnsafeReadScheduledCompact(tx)
 	// index keys concurrently as they're loaded in from tx
 	keysGauge.Set(0)
-	rkvc, revc := restoreIntoIndex(s.lg, s.kvindex)
+
+	kvIndexBuilder := newTreeIndexBuilder(s.lg)
+	rkvc, revc := restoreIntoIndex(s.lg, kvIndexBuilder)
 	for {
 		keys, vals := tx.UnsafeRange(schema.Key, min, max, int64(restoreChunkKeys))
 		if len(keys) == 0 {
@@ -372,9 +374,12 @@ func (s *store) restore() error {
 	}
 	close(rkvc)
 
+	currentRev := <-revc
+	s.kvindex = kvIndexBuilder.Build()
+
 	{
 		s.revMu.Lock()
-		s.currentRev = <-revc
+		s.currentRev = currentRev
 
 		// keys in the range [compacted revision -N, compaction] might all be deleted due to compaction.
 		// the correct revision should be set to compaction revision in the case, not the largest revision
@@ -436,39 +441,17 @@ func (s *store) restore() error {
 }
 
 type revKeyValue struct {
-	key  []byte
-	kv   *mvccpb.KeyValue
-	kstr string
+	key []byte
+	kv  *mvccpb.KeyValue
 }
 
-func restoreIntoIndex(lg *zap.Logger, idx index) (chan<- revKeyValue, <-chan int64) {
+func restoreIntoIndex(lg *zap.Logger, builder indexBuilder) (chan<- revKeyValue, <-chan int64) {
 	rkvc, revc := make(chan revKeyValue, restoreChunkKeys), make(chan int64, 1)
 	go func() {
 		currentRev := int64(1)
 		defer func() { revc <- currentRev }()
-		// restore the tree index from streaming the unordered index.
-		kiCache := make(map[string]*keyIndex, restoreChunkKeys)
-		for rkv := range rkvc {
-			ki, ok := kiCache[rkv.kstr]
-			// purge kiCache if many keys but still missing in the cache
-			if !ok && len(kiCache) >= restoreChunkKeys {
-				i := 10
-				for k := range kiCache {
-					delete(kiCache, k)
-					if i--; i == 0 {
-						break
-					}
-				}
-			}
-			// cache miss, fetch from tree index if there
-			if !ok {
-				ki = &keyIndex{key: rkv.kv.Key}
-				if idxKey := idx.KeyIndex(ki); idxKey != nil {
-					kiCache[rkv.kstr], ki = idxKey, idxKey
-					ok = true
-				}
-			}
 
+		for rkv := range rkvc {
 			rev := BytesToRev(rkv.key)
 			verify.Verify("revision shouldn't be less than the previous revision", func() (bool, map[string]any) {
 				return rev.Main >= currentRev, map[string]any{
@@ -478,23 +461,14 @@ func restoreIntoIndex(lg *zap.Logger, idx index) (chan<- revKeyValue, <-chan int
 			})
 			currentRev = rev.Main
 
-			if ok {
-				if isTombstone(rkv.key) {
-					if err := ki.tombstone(lg, rev.Main, rev.Sub); err != nil {
-						lg.Warn("tombstone encountered error", zap.Error(err))
-					}
-					continue
+			key := rkv.kv.Key
+			if isTombstone(rkv.key) {
+				if err := builder.Tombstone(key, rev); err != nil {
+					lg.Warn("tombstone encountered error", zap.Error(err))
 				}
-				ki.put(lg, rev.Main, rev.Sub)
-			} else {
-				if isTombstone(rkv.key) {
-					ki.restoreTombstone(lg, rev.Main, rev.Sub)
-				} else {
-					ki.restore(lg, Revision{Main: rkv.kv.CreateRevision}, rev, rkv.kv.Version)
-				}
-				idx.Insert(ki)
-				kiCache[rkv.kstr] = ki
+				continue
 			}
+			builder.Put(key, Revision{Main: rkv.kv.CreateRevision}, rev, rkv.kv.Version)
 		}
 	}()
 	return rkvc, revc
@@ -510,13 +484,12 @@ func restoreChunk(lg *zap.Logger, kvc chan<- revKeyValue, keys, vals [][]byte, k
 		}
 		rkv.kv = kv
 
-		rkv.kstr = string(rkv.kv.Key)
 		if isTombstone(key) {
-			delete(keyToLease, rkv.kstr)
+			delete(keyToLease, string(rkv.kv.Key))
 		} else if lid := lease.LeaseID(rkv.kv.Lease); lid != lease.NoLease {
-			keyToLease[rkv.kstr] = lid
+			keyToLease[string(rkv.kv.Key)] = lid
 		} else {
-			delete(keyToLease, rkv.kstr)
+			delete(keyToLease, string(rkv.kv.Key))
 		}
 		kvc <- rkv
 	}
