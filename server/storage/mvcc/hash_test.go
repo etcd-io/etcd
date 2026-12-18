@@ -232,3 +232,36 @@ func TestHasherStoreFull(t *testing.T) {
 		t.Errorf("Didn't expect error for new revision, err: %v", err)
 	}
 }
+
+// TestHashByRevZeroAfterCompactZero ensures that HashByRev(0) returns the hash
+// at the current revision after Compact(0). Compact(0) stores a hash with
+// Revision 0, which must not be returned in place of the current one, so that
+// a member that keeps running and a member that restarts report the same hash.
+func TestHashByRevZeroAfterCompactZero(t *testing.T) {
+	b, _ := betesting.NewDefaultTmpBackend(t)
+	s := NewStore(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
+	defer b.Close()
+
+	s.Put([]byte("a"), []byte("1"), lease.NoLease)
+	s.Put([]byte("b"), []byte("2"), lease.NoLease)
+	s.Put([]byte("c"), []byte("3"), lease.NoLease)
+	done, err := s.Compact(traceutil.TODO(), 0)
+	require.NoError(t, err)
+	<-done
+	hashes := s.HashStorage().Hashes()
+	require.Len(t, hashes, 1)
+	require.Equal(t, int64(0), hashes[0].Revision)
+
+	got, currentRev, err := s.HashStorage().HashByRev(0)
+	require.NoError(t, err)
+	assert.Equal(t, int64(4), currentRev)
+	assert.Equal(t, int64(4), got.Revision)
+	assert.Equal(t, int64(0), got.CompactRevision)
+	require.NoError(t, s.Close())
+
+	restarted := NewStore(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
+	defer restarted.Close()
+	want, _, err := restarted.HashStorage().HashByRev(0)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+}

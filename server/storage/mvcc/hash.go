@@ -137,6 +137,10 @@ func (s *hashStorage) Hash() (hash uint32, revision int64, err error) {
 }
 
 func (s *hashStorage) HashByRev(rev int64) (KeyValueHash, int64, error) {
+	// rev 0 means the current revision, not a hash stored by Compact(0).
+	if rev == 0 {
+		return s.store.hashByRev(rev)
+	}
 	s.hashMu.RLock()
 	for _, h := range s.hashes {
 		if rev == h.Revision {
