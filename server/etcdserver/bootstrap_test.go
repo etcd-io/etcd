@@ -157,6 +157,10 @@ func TestBootstrapBackend(t *testing.T) {
 		prepareData           func(config.ServerConfig) error
 		expectedConsistentIdx uint64
 		expectedError         error
+		// expectedSnapshotAdopted asserts whether boot replaced the backend
+		// with the snapshot db, which triggers the snapshot hash check in
+		// NewServer (issue #22928).
+		expectedSnapshotAdopted bool
 	}{
 		{
 			name:                  "bootstrap backend success: no data files",
@@ -165,10 +169,11 @@ func TestBootstrapBackend(t *testing.T) {
 			expectedError:         nil,
 		},
 		{
-			name:                  "bootstrap backend success: have data files and snapshot db file",
-			prepareData:           prepareData,
-			expectedConsistentIdx: 5,
-			expectedError:         nil,
+			name:                    "bootstrap backend success: have data files and snapshot db file",
+			prepareData:             prepareData,
+			expectedConsistentIdx:   5,
+			expectedError:           nil,
+			expectedSnapshotAdopted: true,
 		},
 		// TODO(ahrtr): add more test cases
 		// https://github.com/etcd-io/etcd/issues/13507
@@ -207,6 +212,9 @@ func TestBootstrapBackend(t *testing.T) {
 
 			if backend.ci.ConsistentIndex() != tt.expectedConsistentIdx {
 				t.Errorf("expected consistent index: %d, got: %d", tt.expectedConsistentIdx, backend.ci.ConsistentIndex())
+			}
+			if backend.snapshotAdopted != tt.expectedSnapshotAdopted {
+				t.Errorf("expected snapshotAdopted: %v, got: %v", tt.expectedSnapshotAdopted, backend.snapshotAdopted)
 			}
 		})
 	}

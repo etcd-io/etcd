@@ -179,6 +179,11 @@ type bootstrappedBackend struct {
 	ci       cindex.ConsistentIndexer
 	beExist  bool
 	snapshot *raftpb.Snapshot
+	// snapshotAdopted is true when the backend file was just replaced by a
+	// snapshot database (crash between raft persisting the snapshot to the
+	// WAL and the apply completing). The server verifies the restored state
+	// against peers before serving it; see NewServer and issue #22928.
+	snapshotAdopted bool
 }
 
 func (s *bootstrappedBackend) Close() {
@@ -278,8 +283,9 @@ func bootstrapBackend(cfg config.ServerConfig, haveWAL bool) (backend *bootstrap
 
 	// TODO(serathius): Implement schema setup in fresh storage
 	var snapshot *raftpb.Snapshot
+	snapshotAdopted := false
 	if haveWAL {
-		snapshot, be, err = recoverSnapshot(cfg, be, beExist, beHooks, ci)
+		snapshot, be, snapshotAdopted, err = recoverSnapshot(cfg, be, beExist, beHooks, ci)
 		if err != nil {
 			return nil, err
 		}
@@ -300,11 +306,12 @@ func bootstrapBackend(cfg config.ServerConfig, haveWAL bool) (backend *bootstrap
 	}
 
 	return &bootstrappedBackend{
-		beHooks:  beHooks,
-		be:       be,
-		ci:       ci,
-		beExist:  beExist,
-		snapshot: snapshot,
+		beHooks:         beHooks,
+		be:              be,
+		ci:              ci,
+		beExist:         beExist,
+		snapshot:        snapshot,
+		snapshotAdopted: snapshotAdopted,
 	}, nil
 }
 
@@ -438,14 +445,18 @@ func bootstrapClusterWithWAL(cfg config.ServerConfig, meta *snapshotMetadata) (*
 	}, nil
 }
 
-func recoverSnapshot(cfg config.ServerConfig, be backend.Backend, beExist bool, beHooks *serverstorage.BackendHooks, ci cindex.ConsistentIndexer) (*raftpb.Snapshot, backend.Backend, error) {
+// recoverSnapshot finds a snapshot to restart the raft node from. It reports
+// whether the backend was replaced by the snapshot database at boot (i.e. a
+// snapshot was newly adopted), so the caller can verify it before serving.
+func recoverSnapshot(cfg config.ServerConfig, be backend.Backend, beExist bool, beHooks *serverstorage.BackendHooks, ci cindex.ConsistentIndexer) (*raftpb.Snapshot, backend.Backend, bool, error) {
 	// Find a snapshot to start/restart a raft node
 	walSnaps, err := wal.ValidSnapshotEntries(cfg.Logger, cfg.WALDir())
 	if err != nil {
-		return nil, be, err
+		return nil, be, false, err
 	}
 
 	var snapshot *raftpb.Snapshot
+	var snapshotAdopted bool
 	if len(walSnaps) > 0 {
 		idx := len(walSnaps) - 1
 		snapshot = &raftpb.Snapshot{
@@ -466,7 +477,7 @@ func recoverSnapshot(cfg config.ServerConfig, be backend.Backend, beExist bool, 
 	}
 
 	if snapshot != nil {
-		if be, err = serverstorage.RecoverSnapshotBackend(cfg, be, snapshot, beExist, beHooks); err != nil {
+		if be, snapshotAdopted, err = serverstorage.RecoverSnapshotBackend(cfg, be, snapshot, beExist, beHooks); err != nil {
 			cfg.Logger.Panic("failed to recover v3 backend from snapshot", zap.Error(err))
 		}
 		// A snapshot db may have already been recovered, and the old db should have
@@ -479,7 +490,7 @@ func recoverSnapshot(cfg config.ServerConfig, be backend.Backend, beExist bool, 
 			kvindex := ci.ConsistentIndex()
 			if kvindex < snapshot.Metadata.GetIndex() {
 				if kvindex != 0 {
-					return nil, be, fmt.Errorf("database file (%v index %d) does not match with snapshot (index %d)", cfg.BackendPath(), kvindex, snapshot.Metadata.GetIndex())
+					return nil, be, snapshotAdopted, fmt.Errorf("database file (%v index %d) does not match with snapshot (index %d)", cfg.BackendPath(), kvindex, snapshot.Metadata.GetIndex())
 				}
 				cfg.Logger.Warn(
 					"consistent index was never saved",
@@ -490,7 +501,7 @@ func recoverSnapshot(cfg config.ServerConfig, be backend.Backend, beExist bool, 
 	} else {
 		cfg.Logger.Info("No snapshot found. Recovering WAL from scratch!")
 	}
-	return snapshot, be, nil
+	return snapshot, be, snapshotAdopted, nil
 }
 
 func (c *bootstrappedCluster) Finalize(cfg config.ServerConfig, s *bootstrappedStorage) error {
