@@ -239,24 +239,24 @@ func (wps *watchProxyStream) recvLoop() error {
 			cr := uv.CreateRequest
 
 			if cr.StartRevision < 0 {
-				wps.watchCh <- &pb.WatchResponse{
+				wps.post(&pb.WatchResponse{
 					Header:       &pb.ResponseHeader{},
 					WatchId:      clientv3.InvalidWatchID,
 					Created:      true,
 					Canceled:     true,
 					CancelReason: rpctypes.ErrCompacted.Error(),
-				}
+				})
 				continue
 			}
 
 			if err := wps.checkPermissionForWatch(cr.Key, cr.RangeEnd); err != nil {
-				wps.watchCh <- &pb.WatchResponse{
+				wps.post(&pb.WatchResponse{
 					Header:       &pb.ResponseHeader{},
 					WatchId:      clientv3.InvalidWatchID,
 					Created:      true,
 					Canceled:     true,
 					CancelReason: err.Error(),
-				}
+				})
 				continue
 			}
 
@@ -297,6 +297,15 @@ func (wps *watchProxyStream) recvLoop() error {
 	}
 }
 
+// post queues resp for sendLoop. It gives up when the stream is done so a
+// producer cannot block forever on a full watchCh after sendLoop has exited.
+func (wps *watchProxyStream) post(resp *pb.WatchResponse) {
+	select {
+	case wps.watchCh <- resp:
+	case <-wps.ctx.Done():
+	}
+}
+
 func (wps *watchProxyStream) sendLoop() {
 	for {
 		select {
@@ -328,5 +337,5 @@ func (wps *watchProxyStream) delete(id int64) {
 		WatchId:  id,
 		Canceled: true,
 	}
-	wps.watchCh <- resp
+	wps.post(resp)
 }
