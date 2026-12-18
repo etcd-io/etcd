@@ -594,8 +594,11 @@ func TestNewListenerWithACRLFile(t *testing.T) {
 
 	clientCert, err := x509.ParseCertificate(loadFileAsPEM(clientTLSInfo.CertFile))
 	require.NoErrorf(t, err, "unable to parse client cert")
+	clientKey, err := x509.ParseECPrivateKey(loadFileAsPEM(clientTLSInfo.KeyFile))
+	require.NoErrorf(t, err, "unable to parse client key")
 
 	tests := map[string]struct {
+		expectListenerError       bool
 		expectHandshakeError      bool
 		revokedCertificateEntries []x509.RevocationListEntry
 		revocationListContents    []byte
@@ -613,7 +616,7 @@ func TestNewListenerWithACRLFile(t *testing.T) {
 			},
 		},
 		"invalid CRL file content": {
-			expectHandshakeError:   true,
+			expectListenerError:    true,
 			revocationListContents: []byte("@invalidcontent"),
 		},
 	}
@@ -626,21 +629,18 @@ func TestNewListenerWithACRLFile(t *testing.T) {
 			tlsInfo.TrustedCAFile = clientTLSInfo.CertFile
 			tlsInfo.CRLFile = filepath.Join(tmpdir, "revoked.r0")
 
-			cert, err := x509.ParseCertificate(loadFileAsPEM(tlsInfo.CertFile))
+			serverCert, err := x509.ParseCertificate(loadFileAsPEM(tlsInfo.CertFile))
 			require.NoErrorf(t, err, "unable to decode server cert")
-
-			key, err := x509.ParseECPrivateKey(loadFileAsPEM(tlsInfo.KeyFile))
-			require.NoErrorf(t, err, "unable to parse server key")
 
 			revocationListContents := test.revocationListContents
 			if len(revocationListContents) == 0 {
 				tmpl := &x509.RevocationList{
 					RevokedCertificateEntries: test.revokedCertificateEntries,
-					ThisUpdate:                time.Now(),
+					ThisUpdate:                time.Now().Add(-time.Minute),
 					NextUpdate:                time.Now().Add(time.Hour),
 					Number:                    big.NewInt(1),
 				}
-				revocationListContents, err = x509.CreateRevocationList(rand.Reader, tmpl, cert, key)
+				revocationListContents, err = x509.CreateRevocationList(rand.Reader, tmpl, clientCert, clientKey)
 				require.NoErrorf(t, err, "unable to create revocation list")
 			}
 
@@ -655,17 +655,21 @@ func TestNewListenerWithACRLFile(t *testing.T) {
 			}
 
 			rootCAs := x509.NewCertPool()
-			rootCAs.AddCert(cert)
+			rootCAs.AddCert(serverCert)
 
-			clientCert, err := tls.LoadX509KeyPair(clientTLSInfo.CertFile, clientTLSInfo.KeyFile)
+			clientKeyPair, err := tls.LoadX509KeyPair(clientTLSInfo.CertFile, clientTLSInfo.KeyFile)
 			require.NoErrorf(t, err, "unable to create peer cert")
 
 			ln, err := NewListener("127.0.0.1:0", "https", tlsInfo)
+			if test.expectListenerError {
+				require.Error(t, err, "expected error starting listener with invalid CRL file")
+				return
+			}
 			require.NoErrorf(t, err, "unable to start listener")
 
 			tlsConfig := &tls.Config{}
 			tlsConfig.InsecureSkipVerify = false
-			tlsConfig.Certificates = []tls.Certificate{clientCert}
+			tlsConfig.Certificates = []tls.Certificate{clientKeyPair}
 			tlsConfig.RootCAs = rootCAs
 
 			tr := &http.Transport{TLSClientConfig: tlsConfig}

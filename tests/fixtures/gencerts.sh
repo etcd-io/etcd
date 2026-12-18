@@ -75,6 +75,7 @@ cfssl gencert --ca ./ca.crt \
 mv server-revoked.pem server-revoked.crt
 mv server-revoked-key.pem server-revoked.key.insecure
 grep serial revoked.stderr | awk ' { print $9 } ' >revoke.txt
-cfssl gencrl revoke.txt ca.crt ca-key.pem | base64 --decode >revoke.crl
+# Use 10-year CRL validity (315360000s = 87600h) to match gencert.json cert expiry.
+cfssl gencrl revoke.txt ca.crt ca-key.pem 315360000 | base64 --decode >revoke.crl
 
 rm -f *.csr *.pem *.stderr *.txt

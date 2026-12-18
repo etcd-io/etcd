@@ -15,6 +15,7 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -58,6 +59,7 @@ func newTLSListener(l net.Listener, tlsinfo *TLSInfo, check tlsCheckFunc) (net.L
 	}
 	tlscfg, err := tlsinfo.ServerConfig()
 	if err != nil {
+		l.Close()
 		return nil, err
 	}
 
@@ -67,14 +69,15 @@ func newTLSListener(l net.Listener, tlsinfo *TLSInfo, check tlsCheckFunc) (net.L
 	}
 
 	if len(tlsinfo.CRLFile) > 0 {
+		crlFile := tlsinfo.CRLFile
 		prevCheck := check
 		check = func(ctx context.Context, tlsConn *tls.Conn) error {
 			if err := prevCheck(ctx, tlsConn); err != nil {
 				return err
 			}
 			st := tlsConn.ConnectionState()
-			if certs := st.PeerCertificates; len(certs) > 0 {
-				return checkCRL(tlsinfo.CRLFile, certs)
+			if len(st.VerifiedChains) > 0 || len(st.PeerCertificates) > 0 {
+				return checkCRL(crlFile, st.VerifiedChains, st.PeerCertificates)
 			}
 			return nil
 		}
@@ -175,9 +178,9 @@ func (l *tlsListener) acceptLoop() {
 }
 
 // ConfigureCRLVerification appends a VerifyConnection hook to cfg that
-// rejects any peer certificate whose serial number appears in the CRL file
-// configured on info. It is a no-op when CRLFile is empty. Any existing
-// VerifyConnection hook is called first and its error short-circuits.
+// validates the peer certificate chain against the CRL file configured on
+// info. It is a no-op when CRLFile is empty. Any existing VerifyConnection
+// hook is called first and its error short-circuits.
 func (info TLSInfo) ConfigureCRLVerification(cfg *tls.Config) {
 	if len(info.CRLFile) == 0 {
 		return
@@ -190,31 +193,137 @@ func (info TLSInfo) ConfigureCRLVerification(cfg *tls.Config) {
 				return err
 			}
 		}
-		if len(cs.PeerCertificates) == 0 {
+		if len(cs.VerifiedChains) == 0 && len(cs.PeerCertificates) == 0 {
 			return nil
 		}
-		return checkCRL(crlFile, cs.PeerCertificates)
+		return checkCRL(crlFile, cs.VerifiedChains, cs.PeerCertificates)
 	}
 }
 
-func checkCRL(crlPath string, cert []*x509.Certificate) error {
-	// TODO: cache
+func loadCRL(crlPath string) (*x509.RevocationList, error) {
 	crlBytes, err := os.ReadFile(crlPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	certList, err := x509.ParseRevocationList(crlBytes)
+	return x509.ParseRevocationList(crlBytes)
+}
+
+func checkCRL(crlPath string, verifiedChains [][]*x509.Certificate, peerCerts []*x509.Certificate) error {
+	return checkCRLAt(crlPath, verifiedChains, peerCerts, time.Now())
+}
+
+func checkCRLAt(crlPath string, verifiedChains [][]*x509.Certificate, peerCerts []*x509.Certificate, now time.Time) error {
+	// TODO: cache
+	crl, err := loadCRL(crlPath)
 	if err != nil {
 		return err
 	}
-	revokedSerials := make(map[string]struct{})
-	for _, rc := range certList.RevokedCertificateEntries {
-		revokedSerials[string(rc.SerialNumber.Bytes())] = struct{}{}
+	if !crl.ThisUpdate.IsZero() && now.Before(crl.ThisUpdate) {
+		return fmt.Errorf("transport: CRL is not yet valid (thisUpdate %s)", crl.ThisUpdate.UTC().Format(time.RFC3339))
 	}
-	for _, c := range cert {
-		serial := string(c.SerialNumber.Bytes())
-		if _, ok := revokedSerials[serial]; ok {
+	if !crl.NextUpdate.IsZero() && now.After(crl.NextUpdate) {
+		return fmt.Errorf("transport: CRL has expired (nextUpdate %s)", crl.NextUpdate.UTC().Format(time.RFC3339))
+	}
+
+	revokedSerials := make(map[string]struct{}, len(crl.RevokedCertificateEntries))
+	for _, rc := range crl.RevokedCertificateEntries {
+		if rc.SerialNumber != nil {
+			revokedSerials[rc.SerialNumber.String()] = struct{}{}
+		}
+	}
+
+	var firstErr error
+	checkedChain := false
+	for _, chain := range verifiedChains {
+		if len(chain) == 0 {
+			continue
+		}
+		checkedChain = true
+		err := checkChainCRL(crl, revokedSerials, chain)
+		if err == nil {
+			return nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if checkedChain {
+		return firstErr
+	}
+
+	return checkPeerCertsCRL(crl, revokedSerials, peerCerts)
+}
+
+func checkChainCRL(crl *x509.RevocationList, revokedSerials map[string]struct{}, chain []*x509.Certificate) error {
+	verifiedIssuers := make(map[*x509.Certificate]struct{})
+	for i, cert := range chain {
+		if cert == nil || !bytes.Equal(crl.RawIssuer, cert.RawIssuer) {
+			continue
+		}
+
+		var issuerCert *x509.Certificate
+		if i+1 < len(chain) {
+			issuerCert = chain[i+1]
+		} else if bytes.Equal(cert.RawIssuer, cert.RawSubject) {
+			issuerCert = cert
+		}
+		if err := verifyCertAgainstCRL(crl, revokedSerials, verifiedIssuers, cert, issuerCert); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkPeerCertsCRL(crl *x509.RevocationList, revokedSerials map[string]struct{}, peerCerts []*x509.Certificate) error {
+	verifiedIssuers := make(map[*x509.Certificate]struct{})
+	for _, cert := range peerCerts {
+		if cert == nil || !bytes.Equal(crl.RawIssuer, cert.RawIssuer) {
+			continue
+		}
+
+		issuerCert := findIssuerCert(cert, peerCerts)
+		if err := verifyCertAgainstCRL(crl, revokedSerials, verifiedIssuers, cert, issuerCert); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyCertAgainstCRL(
+	crl *x509.RevocationList,
+	revokedSerials map[string]struct{},
+	verifiedIssuers map[*x509.Certificate]struct{},
+	cert *x509.Certificate,
+	issuerCert *x509.Certificate,
+) error {
+	if issuerCert == nil || !bytes.Equal(crl.RawIssuer, issuerCert.RawSubject) {
+		return fmt.Errorf("transport: cannot verify CRL signature for issuer %q: issuer certificate not found", crl.Issuer)
+	}
+	if _, ok := verifiedIssuers[issuerCert]; !ok {
+		if err := crl.CheckSignatureFrom(issuerCert); err != nil {
+			return fmt.Errorf("transport: CRL signature verification failed: %w", err)
+		}
+		verifiedIssuers[issuerCert] = struct{}{}
+	}
+	if cert.SerialNumber != nil {
+		if _, ok := revokedSerials[cert.SerialNumber.String()]; ok {
+			serial := cert.SerialNumber.Bytes()
+			if len(serial) == 0 {
+				serial = []byte{0}
+			}
 			return fmt.Errorf("transport: certificate serial %x revoked", serial)
+		}
+	}
+	return nil
+}
+
+func findIssuerCert(cert *x509.Certificate, candidates []*x509.Certificate) *x509.Certificate {
+	for _, cand := range candidates {
+		if cand == nil {
+			continue
+		}
+		if bytes.Equal(cand.RawSubject, cert.RawIssuer) && cert.CheckSignatureFrom(cand) == nil {
+			return cand
 		}
 	}
 	return nil

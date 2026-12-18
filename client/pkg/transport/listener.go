@@ -577,6 +577,12 @@ func (info TLSInfo) ServerConfig() (*tls.Config, error) {
 		cfg.ClientCAs = cp
 	}
 
+	if info.CRLFile != "" {
+		if _, err := loadCRL(info.CRLFile); err != nil {
+			return nil, fmt.Errorf("failed to load CRL file %q: %w", info.CRLFile, err)
+		}
+	}
+
 	// "h2" NextProtos is necessary for enabling HTTP2 for go's HTTP server
 	cfg.NextProtos = []string{"h2"}
 
