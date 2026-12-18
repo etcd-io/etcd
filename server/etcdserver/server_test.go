@@ -26,6 +26,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1176,6 +1177,64 @@ func TestPublishV3Retry(t *testing.T) {
 	srv.publishV3(10 * time.Nanosecond)
 	ch <- struct{}{}
 	<-ch
+}
+
+// dropFirstProposalNode simulates a proposal that raft accepted but that never
+// reached the leader (for example because the transport peers were replaced
+// while applying a snapshot). Only the second proposal gets applied.
+type dropFirstProposalNode struct {
+	nodeRecorder
+	w     wait.Wait
+	calls atomic.Int32
+}
+
+func (n *dropFirstProposalNode) Propose(ctx context.Context, data []byte) error {
+	if n.calls.Add(1) < 2 {
+		return nil
+	}
+	var r pb.InternalRaftRequest
+	if err := proto.Unmarshal(data, &r); err != nil {
+		return err
+	}
+	n.w.Trigger(r.Header.ID, &apply2.Result{})
+	return nil
+}
+
+// TestPublishV3DroppedProposal tests that a publish request lost after raft
+// accepted it is retried after an election timeout, not after the full
+// publish timeout.
+func TestPublishV3DroppedProposal(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	lg := zaptest.NewLogger(t)
+	be, _ := betesting.NewDefaultTmpBackend(t)
+	defer betesting.Close(t, be)
+	w := wait.New()
+	n := &dropFirstProposalNode{nodeRecorder: *newNodeRecorder(), w: w}
+	srv := &EtcdServer{
+		lgMu:       new(sync.RWMutex),
+		lg:         lg,
+		readych:    make(chan struct{}),
+		Cfg:        config.ServerConfig{Logger: lg, TickMs: 10, ElectionTicks: 10, SnapshotCatchUpEntries: DefaultSnapshotCatchUpEntries, MaxRequestBytes: 1000, ServerFeatureGate: features.NewDefaultServerFeatureGate("test", lg)},
+		memberID:   1,
+		r:          *newRaftNode(raftNodeConfig{lg: lg, Node: n, storage: mockstorage.NewStorageRecorder("")}),
+		attributes: membership.Attributes{Name: "node1", ClientURLs: []string{"http://a"}},
+		cluster:    &membership.RaftCluster{},
+		w:          w,
+		stopping:   make(chan struct{}),
+		reqIDGen:   idutil.NewGenerator(0, time.Time{}),
+		authStore:  auth.NewAuthStore(lg, schema.NewAuthBackend(lg, be), nil, 0),
+		be:         be,
+		ctx:        ctx,
+		cancel:     cancel,
+	}
+
+	start := time.Now()
+	srv.publishV3(5 * time.Second)
+	elapsed := time.Since(start)
+	t.Logf("publish took %v", elapsed)
+
+	assert.EqualValues(t, 2, n.calls.Load())
+	assert.Lessf(t, elapsed, 2*time.Second, "publish waited for the full timeout after a dropped proposal")
 }
 
 func TestUpdateVersionV3(t *testing.T) {
