@@ -200,6 +200,9 @@ type ServerConfig struct {
 
 	// Metrics types of metrics - should be either 'basic' or 'extensive'
 	Metrics string
+
+	//Maximum number of watchers allowed per stream 
+	MaxWatchersPerStream uint
 }
 
 // VerifyBootstrap sanity-checks the initial config for bootstrap case

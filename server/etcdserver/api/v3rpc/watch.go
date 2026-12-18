@@ -48,6 +48,7 @@ type watchServer struct {
 	memberID  int64
 
 	maxRequestBytes uint
+	maxWatcher      uint
 
 	sg        apply.RaftStatusGetter
 	watchable mvcc.WatchableKV
@@ -66,6 +67,7 @@ func NewWatchServer(s *etcdserver.EtcdServer) pb.WatchServer {
 		memberID:  int64(s.MemberID()),
 
 		maxRequestBytes: s.Cfg.MaxRequestBytesWithOverhead(),
+		maxWatcher:      s.Cfg.MaxWatchersPerStream,
 
 		sg:        s,
 		watchable: s.Watchable(),
@@ -174,7 +176,7 @@ func (ws *watchServer) Watch(stream pb.Watch_WatchServer) (err error) {
 		ag:        ws.ag,
 
 		gRPCStream:  stream,
-		watchStream: ws.watchable.NewWatchStream(),
+		watchStream: ws.watchable.NewWatchStream(ws.maxWatcher),
 		// chan for sending control response like watcher created and canceled.
 		ctrlStream: make(chan *pb.WatchResponse, ctrlStreamBufLen),
 

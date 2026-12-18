@@ -40,7 +40,7 @@ func TestWatcherWatchID(t *testing.T) {
 	s := New(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
 	defer cleanup(s, b)
 
-	w := s.NewWatchStream()
+	w := s.NewWatchStream(0)
 	defer w.Close()
 
 	idm := make(map[WatchID]struct{})
@@ -90,7 +90,7 @@ func TestWatcherRequestsCustomID(t *testing.T) {
 	s := New(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
 	defer cleanup(s, b)
 
-	w := s.NewWatchStream()
+	w := s.NewWatchStream(0)
 	defer w.Close()
 
 	// - Request specifically ID #1
@@ -127,7 +127,7 @@ func TestWatcherWatchPrefix(t *testing.T) {
 	s := New(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
 	defer cleanup(s, b)
 
-	w := s.NewWatchStream()
+	w := s.NewWatchStream(0)
 	defer w.Close()
 
 	idm := make(map[WatchID]struct{})
@@ -199,7 +199,7 @@ func TestWatchResponseEventsNotSharedAcrossWatchers(t *testing.T) {
 	s := New(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
 	defer cleanup(s, b)
 
-	w := s.NewWatchStream()
+	w := s.NewWatchStream(0)
 	defer w.Close()
 
 	key := []byte("foo")
@@ -254,7 +254,7 @@ func TestWatcherWatchWrongRange(t *testing.T) {
 	s := New(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
 	defer cleanup(s, b)
 
-	w := s.NewWatchStream()
+	w := s.NewWatchStream(0)
 	defer w.Close()
 
 	if _, err := w.Watch(t.Context(), 0, []byte("foa"), []byte("foa"), 1); !errors.Is(err, ErrEmptyWatcherRange) {
@@ -285,7 +285,7 @@ func TestWatchDeleteRange(t *testing.T) {
 		s.Put([]byte(fmt.Sprintf("%s_%d", testKeyPrefix, i)), []byte("bar"), lease.NoLease)
 	}
 
-	w := s.NewWatchStream()
+	w := s.NewWatchStream(0)
 	from, to := testKeyPrefix, []byte(fmt.Sprintf("%s_%d", testKeyPrefix, 99))
 	w.Watch(t.Context(), 0, from, to, 0)
 
@@ -314,7 +314,7 @@ func TestWatchStreamCancelWatcherByID(t *testing.T) {
 	s := New(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
 	defer cleanup(s, b)
 
-	w := s.NewWatchStream()
+	w := s.NewWatchStream(0)
 	defer w.Close()
 
 	id, _ := w.Watch(t.Context(), 0, []byte("foo"), nil, 0)
@@ -349,7 +349,7 @@ func TestWatcherRequestProgressBadId(t *testing.T) {
 	s := newWatchableStore(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
 
 	defer cleanup(s, b)
-	w := s.NewWatchStream()
+	w := s.NewWatchStream(0)
 	badID := WatchID(1000)
 	w.RequestProgress(badID)
 	select {
@@ -403,7 +403,7 @@ func TestWatcherRequestProgress(t *testing.T) {
 
 			s.Put(testKey, testValue, lease.NoLease)
 
-			w := s.NewWatchStream()
+			w := s.NewWatchStream(0)
 
 			id, _ := w.Watch(t.Context(), 0, notTestKey, nil, tc.startRev)
 			w.RequestProgress(id)
@@ -448,7 +448,7 @@ func TestWatcherRequestProgressAll(t *testing.T) {
 	// any notifications on it specifically, but there needs to be
 	// at least one Watch for progress notifications to get
 	// generated.
-	w := s.NewWatchStream()
+	w := s.NewWatchStream(0)
 	w.Watch(t.Context(), 0, notTestKey, nil, 1)
 
 	w.RequestProgressAll()
@@ -477,7 +477,7 @@ func TestWatcherWatchWithFilter(t *testing.T) {
 	s := New(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
 	defer cleanup(s, b)
 
-	w := s.NewWatchStream()
+	w := s.NewWatchStream(0)
 	defer w.Close()
 
 	filterPut := func(e *mvccpb.Event) bool {
