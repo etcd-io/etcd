@@ -859,8 +859,18 @@ func (s *EtcdServer) revokeExpiredLeases(leases []*lease.Lease) {
 		// it can't process any events or messages from raft. It may think it
 		// is still the leader even the leader has already changed.
 		// Refer to https://github.com/etcd-io/etcd/issues/15247
+		//
+		// Leadership is confirmed with the cluster, without the isActive
+		// shortcut of ensureLeadership: a leader whose process was paused
+		// (SIGSTOP, VM or container freeze) finds every lease expired when it
+		// resumes, and its raft ticker fires right away, so it looks active
+		// before raft has handled the higher term of the new leader. Its
+		// revokes would then be forwarded to the new leader and committed.
+		// The per-proposal checks below still apply when the member is
+		// deposed while the batch is being processed.
+		// Refer to https://github.com/etcd-io/etcd/issues/22714
 		lg := s.Logger()
-		if !s.ensureLeadership() {
+		if !s.confirmLeadership() {
 			lg.Warn("Ignore the lease revoking request because current member isn't a leader",
 				zap.Uint64("local-member-id", uint64(s.MemberID())))
 			return
@@ -877,6 +887,28 @@ func (s *EtcdServer) revokeExpiredLeases(leases []*lease.Lease) {
 
 			f := func(lid int64) {
 				s.GoAttach(func() {
+					defer func() { <-c }()
+
+					// The leadership check above runs once for the whole batch and can
+					// be stale by now: this goroutine may have queued behind the
+					// semaphore while the member was deposed, and proposals made
+					// after that are forwarded to and committed by the new leader.
+					// Re-check per proposal that the member is still the leader and
+					// the lease is still expired (a demoted lessor marks leases as
+					// forever; a renewal may already have extended this lease).
+					// Refer to https://github.com/etcd-io/etcd/issues/22714
+					if !s.isLeader() {
+						lg.Debug("skip revoking lease: member is no longer the leader",
+							zap.String("lease-id", fmt.Sprintf("%016x", lid)))
+						return
+					}
+					l := s.lessor.Lookup(lease.LeaseID(lid))
+					if l == nil || l.Remaining() > 0 {
+						lg.Debug("skip revoking lease: lease is no longer expired",
+							zap.String("lease-id", fmt.Sprintf("%016x", lid)))
+						return
+					}
+
 					ctx := s.authStore.WithRoot(s.ctx)
 					_, lerr := s.LeaseRevoke(ctx, &pb.LeaseRevokeRequest{ID: lid})
 					if lerr == nil {
@@ -888,8 +920,6 @@ func (s *EtcdServer) revokeExpiredLeases(leases []*lease.Lease) {
 							zap.Error(lerr),
 						)
 					}
-
-					<-c
 				})
 			}
 
@@ -917,6 +947,13 @@ func (s *EtcdServer) ensureLeadership() bool {
 			zap.Time("now", time.Now()))
 		return true
 	}
+	return s.confirmLeadership()
+}
+
+// confirmLeadership confirms with the cluster, through a linearizable read,
+// that current member is still the leader.
+func (s *EtcdServer) confirmLeadership() bool {
+	lg := s.Logger()
 
 	if newLeaderID := s.raftStatus().Lead; newLeaderID != uint64(s.MemberID()) {
 		lg.Warn("Current member isn't a leader, skip waiting for the read index",
