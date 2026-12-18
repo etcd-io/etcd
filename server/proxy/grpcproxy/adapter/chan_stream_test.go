@@ -19,7 +19,73 @@ import (
 	"errors"
 	"io"
 	"testing"
+	"time"
+
+	"google.golang.org/grpc/metadata"
 )
+
+func TestPipeStream_SetTrailerAfterCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	handlerDone := make(chan struct{})
+	_ = newPipeStream(ctx, func(ss chanServerStream) error {
+		ss.SetTrailer(metadata.Pairs("first", "one"))
+		cancel()
+		ss.SetTrailer(metadata.Pairs("second", "two"))
+		close(handlerDone)
+		return nil
+	})
+
+	select {
+	case <-handlerDone:
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("SetTrailer blocked after the stream context was canceled")
+	}
+}
+
+func TestPipeStream_SetTrailerMultipleCalls(t *testing.T) {
+	firstSent := make(chan struct{})
+	allowSecond := make(chan struct{})
+	secondSent := make(chan struct{})
+	allowReturn := make(chan struct{})
+	handlerDone := make(chan struct{})
+
+	cs := newPipeStream(context.Background(), func(ss chanServerStream) error {
+		defer close(handlerDone)
+		ss.SetTrailer(metadata.Pairs("trailer", "first"))
+		close(firstSent)
+		<-allowSecond
+		ss.SetTrailer(metadata.Pairs("trailer", "second"))
+		close(secondSent)
+		<-allowReturn
+		return nil
+	})
+
+	select {
+	case <-firstSent:
+	case <-time.After(time.Second):
+		t.Fatal("handler did not send the first trailer")
+	}
+	if got := cs.Trailer().Get("trailer"); len(got) != 1 || got[0] != "first" {
+		t.Fatalf("first Trailer() = %v, want [first]", got)
+	}
+	close(allowSecond)
+	select {
+	case <-secondSent:
+	case <-time.After(time.Second):
+		t.Fatal("handler did not send the second trailer")
+	}
+	if got := cs.Trailer().Get("trailer"); len(got) != 1 || got[0] != "second" {
+		t.Fatalf("second Trailer() = %v, want [second]", got)
+	}
+	close(allowReturn)
+	select {
+	case <-handlerDone:
+	case <-time.After(time.Second):
+		t.Fatal("handler did not complete")
+	}
+}
 
 // TestPipeStream_HandlerSuccessReturnsEOF verifies that when a server-streaming
 // handler completes successfully (returns nil), the client receives io.EOF from
