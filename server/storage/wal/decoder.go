@@ -106,6 +106,9 @@ func (d *decoder) decodeRecord(rec *walpb.Record) error {
 	}
 
 	recBytes, padBytes := decodeFrameSize(l)
+	if !validFrameSize(l, recBytes, padBytes) {
+		return fmt.Errorf("%w: [wal] invalid frame size: %d", io.ErrUnexpectedEOF, l)
+	}
 	// The length of current WAL entry must be less than the remaining file size.
 	maxEntryLimit := fileBufReader.FileInfo().Size() - d.lastValidOff - padBytes
 	if recBytes > maxEntryLimit {
@@ -163,6 +166,18 @@ func decodeFrameSize(lenField int64) (recBytes int64, padBytes int64) {
 		padBytes = int64((uint64(lenField) >> 56) & 0x7)
 	}
 	return recBytes, padBytes
+}
+
+func validFrameSize(lenField, recBytes, padBytes int64) bool {
+	framePadding := uint64(lenField) >> 56
+	if framePadding == 0 {
+		// Older WAL files did not add physical padding to records.
+		return true
+	}
+	if padBytes == 0 {
+		return false
+	}
+	return padBytes == 8-recBytes%8 && framePadding == uint64(0x80|padBytes)
 }
 
 // isTornEntry determines whether the last entry of the WAL was partially written
