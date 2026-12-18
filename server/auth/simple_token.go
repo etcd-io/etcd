@@ -219,7 +219,10 @@ func (t *tokenSimple) assign(ctx context.Context, username string, rev uint64) (
 	if index, ok = ctx.Value(AuthenticateParamIndex{}).(uint64); !ok {
 		return "", errors.New("failed to assign")
 	}
-	simpleTokenPrefix := ctx.Value(AuthenticateParamSimpleTokenPrefix{}).(string)
+	simpleTokenPrefix, ok := ctx.Value(AuthenticateParamSimpleTokenPrefix{}).(string)
+	if !ok {
+		return "", errors.New("failed to assign: missing simple token prefix")
+	}
 	token := fmt.Sprintf("%s.%d", simpleTokenPrefix, index)
 	t.assignSimpleTokenToUser(username, token)
 
