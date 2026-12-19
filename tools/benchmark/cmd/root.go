@@ -15,6 +15,8 @@
 package cmd
 
 import (
+	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -32,6 +34,12 @@ var RootCmd = &cobra.Command{
 It uses gRPC client directly and does not depend on
 etcd client library.
 	`,
+	PersistentPreRun: func(_ *cobra.Command, _ []string) {
+		if err := validateGlobalFlags(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	},
 }
 
 var (
@@ -76,4 +84,17 @@ func init() {
 	RootCmd.PersistentFlags().DurationVar(&autoSyncInterval, "auto-sync-interval", time.Duration(0), "AutoSyncInterval is the interval to update endpoints with its latest members")
 
 	RootCmd.PersistentFlags().BoolVar(&generatePerfReport, "report-perfdash", false, "Generate benchmark report in perfdash format")
+}
+
+// validateGlobalFlags rejects --conns and --clients values that would panic
+// or silently do no work: mustCreateClients indexes connections modulo
+// --conns and commands index the returned client slice.
+func validateGlobalFlags() error {
+	if totalConns == 0 {
+		return fmt.Errorf("expected positive --conns, got (%v)", totalConns)
+	}
+	if totalClients == 0 {
+		return fmt.Errorf("expected positive --clients, got (%v)", totalClients)
+	}
+	return nil
 }
