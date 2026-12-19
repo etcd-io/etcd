@@ -1,0 +1,22 @@
+// This is a generated file. Do not edit directly.
+
+go 1.27
+
+toolchain go1.27.5
+
+use (
+	.
+	./api
+	./cache
+	./client/pkg
+	./client/v3
+	./etcdctl
+	./etcdutl
+	./pkg
+	./server
+	./tests
+	./tests/antithesis/pkg
+	./tools/mod
+	./tools/rw-heatmaps
+	./tools/testgrid-analysis
+)
