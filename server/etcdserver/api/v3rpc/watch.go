@@ -408,11 +408,40 @@ func (sws *serverWatchStream) recvLoop() error {
 	}
 }
 
+// rangePrevKV returns the previous version of the key in ev. If it has
+// already been compacted, the compact revision is returned instead so the
+// watch can be canceled rather than sending the event without prevKV.
+func (sws *serverWatchStream) rangePrevKV(ev *mvccpb.Event) (*mvccpb.KeyValue, int64) {
+	txn := sws.watchable.Read(mvcc.ConcurrentReadTxMode, traceutil.TODO())
+	defer txn.End()
+	r, err := txn.Range(context.TODO(), ev.Kv.Key, nil, mvcc.RangeOptions{Rev: ev.Kv.ModRevision - 1})
+	if errors.Is(err, mvcc.ErrCompacted) {
+		return nil, txn.FirstRev()
+	}
+	if err != nil || len(r.KVs) == 0 {
+		return nil, 0
+	}
+	return r.KVs[0], 0
+}
+
+func (sws *serverWatchStream) cancelWatch(id mvcc.WatchID) {
+	if err := sws.watchStream.Cancel(id); err != nil {
+		sws.lg.Debug("failed to cancel watcher", zap.Int64("watch-id", int64(id)), zap.Error(err))
+	}
+	sws.mu.Lock()
+	delete(sws.progress, id)
+	delete(sws.prevKV, id)
+	delete(sws.fragment, id)
+	sws.mu.Unlock()
+}
+
 func (sws *serverWatchStream) sendLoop() {
 	// watch ids that are currently active
 	ids := make(map[mvcc.WatchID]struct{})
 	// watch responses pending on a watch id creation message
 	pending := make(map[mvcc.WatchID][]*pb.WatchResponse)
+	// watch ids canceled because the prevKV they need was compacted
+	compacted := make(map[mvcc.WatchID]struct{})
 
 	interval := GetProgressReportInterval()
 	progressTicker := time.NewTicker(interval)
@@ -439,21 +468,38 @@ func (sws *serverWatchStream) sendLoop() {
 
 			start := time.Now()
 
+			if _, ok := compacted[wresp.WatchID]; ok {
+				// already canceled, drop whatever was still queued for it
+				mvcc.ReportEventReceived(len(wresp.Events))
+				continue
+			}
+
 			// TODO(fuweid): do we still need copy here?
 			evs := wresp.Events
 			events := make([]*mvccpb.Event, len(evs))
 			sws.mu.RLock()
 			needPrevKV := sws.prevKV[wresp.WatchID]
 			sws.mu.RUnlock()
+			var prevKVCompactRev int64
 			for i := range evs {
 				events[i] = evs[i]
 				if needPrevKV && !IsCreateEvent(evs[i]) {
-					opt := mvcc.RangeOptions{Rev: evs[i].Kv.ModRevision - 1}
-					r, err := sws.watchable.Range(context.TODO(), evs[i].Kv.Key, nil, opt)
-					if err == nil && len(r.KVs) != 0 {
-						events[i].PrevKv = r.KVs[0]
+					prevKV, compactRev := sws.rangePrevKV(evs[i])
+					if compactRev != 0 {
+						events = events[:i]
+						prevKVCompactRev = compactRev
+						break
+					}
+					if prevKV != nil {
+						events[i].PrevKv = prevKV
 					}
 				}
+			}
+
+			if prevKVCompactRev != 0 {
+				wresp.CompactRevision = prevKVCompactRev
+				sws.cancelWatch(wresp.WatchID)
+				compacted[wresp.WatchID] = struct{}{}
 			}
 
 			canceled := wresp.CompactRevision != 0
@@ -536,6 +582,7 @@ func (sws *serverWatchStream) sendLoop() {
 				continue
 			}
 			if c.Created {
+				delete(compacted, wid)
 				// flush buffered events
 				ids[wid] = struct{}{}
 				for _, v := range pending[wid] {

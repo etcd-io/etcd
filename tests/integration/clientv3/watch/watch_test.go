@@ -502,6 +502,46 @@ func TestWatchCompactRevision(t *testing.T) {
 	}
 }
 
+func TestWatchPrevKVCompacted(t *testing.T) {
+	integration.BeforeTest(t)
+
+	clus := integration.NewCluster(t, &integration.ClusterConfig{Size: 1})
+	defer clus.Terminate(t)
+
+	cli := clus.RandClient()
+	_, err := cli.Put(t.Context(), "foo", "v1") // rev 2
+	require.NoError(t, err)
+	presp, err := cli.Put(t.Context(), "foo", "v2") // rev 3
+	require.NoError(t, err)
+	rev := presp.Header.Revision
+
+	// rev 2 is the prevKV of the rev 3 event, compact it away
+	_, err = cli.Compact(t.Context(), rev)
+	require.NoError(t, err)
+
+	// watchers that don't ask for prevKV are not affected
+	wresp := <-cli.Watch(t.Context(), "foo", clientv3.WithRev(rev))
+	require.NoError(t, wresp.Err())
+	require.Len(t, wresp.Events, 1)
+
+	wch := cli.Watch(t.Context(), "foo", clientv3.WithRev(rev), clientv3.WithPrevKV())
+	wresp, ok := <-wch
+	require.True(t, ok, "expected wresp, but got closed channel")
+	require.ErrorIs(t, wresp.Err(), rpctypes.ErrCompacted)
+	require.True(t, wresp.Canceled)
+	require.Equal(t, rev, wresp.CompactRevision)
+	require.Empty(t, wresp.Events)
+
+	_, err = cli.Put(t.Context(), "foo", "v3")
+	require.NoError(t, err)
+	select {
+	case wresp, ok = <-wch:
+		require.False(t, ok, "expected closed channel, but got %v", wresp)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for watch channel to close")
+	}
+}
+
 func TestWatchWithProgressNotify2(t *testing.T)       { testWatchWithProgressNotify(t, true) }
 func TestWatchWithProgressNotifyNoEvent(t *testing.T) { testWatchWithProgressNotify(t, false) }
 
