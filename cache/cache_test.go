@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/testing/protocmp"
 
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
@@ -999,5 +1000,25 @@ func TestWaitTillRevisionTriggersProgressRequests(t *testing.T) {
 		return pr.progressRequestsSentCount.Load() == finalCount
 	}); err != nil {
 		t.Fatalf("expected no new progress requests after completion, got %d initially, then changed", finalCount)
+	}
+}
+
+func TestNewRejectsInvalidConfig(t *testing.T) {
+	tests := map[string]Option{
+		"PerWatcherBufferSize":    WithPerWatcherBufferSize(-1),
+		"ResyncInterval":          WithResyncInterval(0),
+		"ProgressNotifyInterval":  WithProgressNotifyInterval(0),
+		"ProgressRequestInterval": WithProgressRequestInterval(0),
+	}
+	for field, opt := range tests {
+		t.Run(field, func(t *testing.T) {
+			// The Get fails so that, without the checks, the cache stays idle and does not panic.
+			client := &clientv3.Client{Watcher: newMockWatcher(1), KV: &kvStub{defaultErr: errors.New("unavailable")}}
+			c, err := New(client, "", opt)
+			if c != nil {
+				c.Close()
+			}
+			require.ErrorContains(t, err, field)
+		})
 	}
 }
