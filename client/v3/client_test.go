@@ -21,6 +21,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Masterminds/semver/v3"
@@ -548,4 +549,59 @@ func (mc *mockCluster) MemberUpdate(ctx context.Context, id uint64, peerAddrs []
 
 func (mc *mockCluster) MemberPromote(ctx context.Context, id uint64) (*MemberPromoteResponse, error) {
 	return nil, nil
+}
+
+type fakeRangeStream struct {
+	etcdserverpb.KVClient
+	grpc.ClientStream
+	chunks int
+	err    error
+}
+
+func (s *fakeRangeStream) RangeStream(context.Context, *etcdserverpb.RangeRequest, ...grpc.CallOption) (etcdserverpb.KV_RangeStreamClient, error) {
+	return s, nil
+}
+
+func (s *fakeRangeStream) Recv() (*etcdserverpb.RangeStreamResponse, error) {
+	if s.chunks == 0 {
+		return nil, s.err
+	}
+	s.chunks--
+	return &etcdserverpb.RangeStreamResponse{RangeResponse: &etcdserverpb.RangeResponse{}}, nil
+}
+
+func TestGetStreamAfterDeadline(t *testing.T) {
+	testutil.RegisterLeakDetection(t)
+
+	for _, tt := range []struct {
+		name             string
+		chunks           int
+		recvErr, wantErr error
+	}{
+		{"complete", 1, io.EOF, nil},
+		{"blocked chunk", 2, io.EOF, context.DeadlineExceeded},
+		{"blocked error", 1, rpctypes.ErrGRPCCompacted, rpctypes.ErrCompacted},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				kv := NewKVFromKVClient(&fakeRangeStream{chunks: tt.chunks, err: tt.recvErr}, nil)
+				stream, err := kv.GetStream(ctx, "foo")
+				require.NoError(t, err)
+
+				// Let the deadline expire with the first chunk still buffered.
+				<-ctx.Done()
+				synctest.Wait()
+
+				var got []RangeStreamResponse
+				for r := range stream {
+					got = append(got, r)
+				}
+				require.Len(t, got, 1)
+				require.ErrorIs(t, got[0].Err(), tt.wantErr)
+				require.Equal(t, tt.wantErr == nil, got[0].RangeResponse != nil)
+			})
+		})
+	}
 }
