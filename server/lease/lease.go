@@ -33,9 +33,8 @@ type Lease struct {
 	// renewingCount tracks in-flight Renew calls so findDueScheduledCheckpoints
 	// does not sample expiry before Renew refreshes it.
 	renewingCount int
-	// checkpointScheduled tracks whether this lease already has a pending entry
-	// in lessor.leaseCheckpointHeap.
-	checkpointScheduled bool
+	// scheduledCheckpoint is the pending heap entry, or nil if none is scheduled.
+	scheduledCheckpoint *LeaseWithTime
 	// expiryMu protects concurrent accesses to expiry
 	expiryMu sync.RWMutex
 	// expiry is time when lease should expire. no expiration when expiry.IsZero() is true

@@ -24,6 +24,7 @@ import (
 	"sort"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Masterminds/semver/v3"
@@ -967,6 +968,17 @@ func TestLessorRenewDoesNotAllowScheduledCheckpointBeforeRefresh(t *testing.T) {
 	}
 }
 
+func localCheckpointer(le *lessor) Checkpointer {
+	return func(_ context.Context, req *pb.LeaseCheckpointRequest) error {
+		for _, cp := range req.Checkpoints {
+			if err := le.Checkpoint(LeaseID(cp.ID), cp.Remaining_TTL, cp.RenewGeneration); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
 func TestLessorCheckpointGenerationPersistsAcrossRestart(t *testing.T) {
 	lg := zaptest.NewLogger(t)
 	_, be := NewTestBackend(t)
@@ -974,14 +986,7 @@ func TestLessorCheckpointGenerationPersistsAcrossRestart(t *testing.T) {
 
 	cfg := LessorConfig{MinLeaseTTL: 1, CheckpointInterval: 100 * time.Millisecond, CheckpointPersist: true}
 	le := newLessor(lg, be, clusterLatest(), cfg)
-	le.SetCheckpointer(func(_ context.Context, req *pb.LeaseCheckpointRequest) error {
-		for _, cp := range req.Checkpoints {
-			if err := le.Checkpoint(LeaseID(cp.ID), cp.Remaining_TTL, cp.RenewGeneration); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	le.SetCheckpointer(localCheckpointer(le))
 	if _, err := le.Grant(7, 30); err != nil {
 		t.Fatal(err)
 	}
@@ -1146,9 +1151,13 @@ func TestLessorRenewRevokeRegrantDoesNotDecrementReplacementGuard(t *testing.T) 
 	le.scheduleCheckpointIfNeeded(rep)
 	le.leaseCheckpointHeap[0].time = time.Now().Add(-time.Second)
 	cps := le.findDueScheduledCheckpoints(maxLeaseCheckpointBatchSize)
+	pending := le.leaseCheckpointHeap.Len()
 	le.mu.Unlock()
 	if len(cps) != 0 {
 		t.Fatalf("findDueScheduledCheckpoints() returned %+v while second renew in flight, want none", cps)
+	}
+	if pending != 1 {
+		t.Errorf("pending checkpoints for replacement lease = %d, want 1", pending)
 	}
 
 	// Release second Renew and verify it completes with full TTL.
@@ -1238,6 +1247,56 @@ func TestLessorDowngradeAndReupgradeResetsGenerationConsistently(t *testing.T) {
 	}
 }
 
+func TestLessorNegativeCheckpointInterval(t *testing.T) {
+	_, be := NewTestBackend(t)
+	defer be.Close()
+	le := newLessor(zap.NewNop(), be, clusterLatest(), LessorConfig{CheckpointInterval: -time.Second})
+	defer le.Stop()
+	if got := le.checkpointInterval; got != defaultLeaseCheckpointInterval {
+		t.Fatalf("checkpoint interval = %v, want %v", got, defaultLeaseCheckpointInterval)
+	}
+}
+
+func TestLessorReschedulesCheckpointAfterRenew(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, be := NewTestBackend(t)
+		defer be.Close()
+
+		const interval = time.Minute
+		le := newLessor(zap.NewNop(), be, clusterLatest(), LessorConfig{CheckpointInterval: interval})
+		defer le.Stop()
+		le.SetCheckpointer(localCheckpointer(le))
+		le.Promote(0)
+		l, err := le.Grant(7, 300)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// The first checkpoint is due while the renewed TTL still rounds up to 300s.
+		time.Sleep(interval - 500*time.Millisecond)
+		if _, err := le.Renew(l.ID); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(500 * time.Millisecond)
+		synctest.Wait()
+		le.mu.RLock()
+		remaining, pending := l.remainingTTL, le.leaseCheckpointHeap.Len()
+		le.mu.RUnlock()
+		if remaining != 0 || pending != 1 {
+			t.Fatalf("remaining TTL = %d, pending checkpoints = %d, want 0 and 1", remaining, pending)
+		}
+
+		// Without further renewals, the next checkpoint must survive a leadership change.
+		time.Sleep(interval)
+		synctest.Wait()
+		le.Demote()
+		le.Promote(0)
+		if got := l.Remaining(); got != 240*time.Second {
+			t.Fatalf("remaining TTL after promotion = %v, want 240s", got)
+		}
+	})
+}
+
 func TestLessorCheckpointHeapDeduplicatesPerLease(t *testing.T) {
 	lg := zaptest.NewLogger(t)
 	_, be := NewTestBackend(t)
@@ -1247,14 +1306,7 @@ func TestLessorCheckpointHeapDeduplicatesPerLease(t *testing.T) {
 	le := newLessor(lg, be, clusterLatest(), cfg)
 	defer le.Stop()
 
-	le.SetCheckpointer(func(_ context.Context, req *pb.LeaseCheckpointRequest) error {
-		for _, cp := range req.Checkpoints {
-			if err := le.Checkpoint(LeaseID(cp.ID), cp.Remaining_TTL, cp.RenewGeneration); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	le.SetCheckpointer(localCheckpointer(le))
 	if _, err := le.Grant(7, 30); err != nil {
 		t.Fatal(err)
 	}
@@ -1291,6 +1343,16 @@ func TestLessorCheckpointHeapDeduplicatesPerLease(t *testing.T) {
 	le.mu.Unlock()
 	if got != 1 {
 		t.Fatalf("leaseCheckpointHeap.Len() after Checkpoint = %d, want 1", got)
+	}
+
+	// Recovery replaces the lease objects, including their pending checkpoints.
+	le.Recover(be, nil)
+	le.Promote(0)
+	le.mu.RLock()
+	got = le.leaseCheckpointHeap.Len()
+	le.mu.RUnlock()
+	if got != 1 {
+		t.Fatalf("leaseCheckpointHeap.Len() after recovery = %d, want 1", got)
 	}
 }
 

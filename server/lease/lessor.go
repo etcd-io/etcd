@@ -213,7 +213,7 @@ func newLessor(lg *zap.Logger, b backend.Backend, cluster cluster, cfg LessorCon
 	checkpointInterval := cfg.CheckpointInterval
 	expiredLeaseRetryInterval := cfg.ExpiredLeasesRetryInterval
 	leaseRevokeRate := cfg.leaseRevokeRate
-	if checkpointInterval == 0 {
+	if checkpointInterval <= 0 {
 		checkpointInterval = defaultLeaseCheckpointInterval
 	}
 	if expiredLeaseRetryInterval == 0 {
@@ -352,6 +352,10 @@ func (le *lessor) Revoke(id LeaseID) error {
 
 	le.mu.Lock()
 	defer le.mu.Unlock()
+	if l.scheduledCheckpoint != nil {
+		heap.Remove(&le.leaseCheckpointHeap, l.scheduledCheckpoint.index)
+		l.scheduledCheckpoint = nil
+	}
 	delete(le.leaseMap, l.ID)
 	// lease deletion needs to be in the same backend transaction with the
 	// kv deletion. Or we might end up with not executing the revoke or not
@@ -664,6 +668,7 @@ func (le *lessor) Recover(b backend.Backend, rd RangeDeleter) {
 
 	le.b = b
 	le.rd = rd
+	le.clearScheduledLeasesCheckpoints()
 	le.leaseMap = make(map[LeaseID]*Lease)
 	le.itemMap = make(map[LeaseItem]LeaseID)
 	le.initAndRecover()
@@ -750,7 +755,7 @@ func (le *lessor) checkpointScheduledLeases() {
 func (le *lessor) clearScheduledLeasesCheckpoints() {
 	le.leaseCheckpointHeap = make(LeaseQueue, 0)
 	for _, l := range le.leaseMap {
-		l.checkpointScheduled = false
+		l.scheduledCheckpoint = nil
 	}
 }
 
@@ -815,7 +820,7 @@ func (le *lessor) findExpiredLeases(limit int) []*Lease {
 }
 
 func (le *lessor) scheduleCheckpointIfNeeded(lease *Lease) {
-	if le.cp == nil || lease.checkpointScheduled {
+	if le.cp == nil || lease.scheduledCheckpoint != nil {
 		return
 	}
 
@@ -826,11 +831,11 @@ func (le *lessor) scheduleCheckpointIfNeeded(lease *Lease) {
 				zap.Duration("intervalSeconds", le.checkpointInterval),
 			)
 		}
-		lease.checkpointScheduled = true
-		heap.Push(&le.leaseCheckpointHeap, &LeaseWithTime{
+		lease.scheduledCheckpoint = &LeaseWithTime{
 			id:   lease.ID,
 			time: time.Now().Add(le.checkpointInterval),
-		})
+		}
+		heap.Push(&le.leaseCheckpointHeap, lease.scheduledCheckpoint)
 	}
 }
 
@@ -852,7 +857,7 @@ func (le *lessor) findDueScheduledCheckpoints(checkpointLimit int) []*pb.LeaseCh
 		if l, ok = le.leaseMap[lt.id]; !ok {
 			continue
 		}
-		l.checkpointScheduled = false
+		l.scheduledCheckpoint = nil
 		if !now.Before(l.expiry) {
 			continue
 		}
@@ -862,6 +867,8 @@ func (le *lessor) findDueScheduledCheckpoints(checkpointLimit int) []*pb.LeaseCh
 		}
 		remainingTTL := int64(math.Ceil(l.expiry.Sub(now).Seconds()))
 		if remainingTTL >= l.ttl {
+			// A recent renewal can still round up to the full TTL.
+			le.scheduleCheckpointIfNeeded(l)
 			continue
 		}
 		if le.lg != nil {
