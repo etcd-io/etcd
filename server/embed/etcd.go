@@ -825,6 +825,9 @@ func (e *Etcd) grpcGatewayDial(splitHTTP bool) (grpcDial func(ctx context.Contex
 		dtls := tlscfg.Clone()
 		// trust local server
 		dtls.InsecureSkipVerify = true
+		// The server-side client certificate verifier requires verifiedChains,
+		// which is always nil when InsecureSkipVerify is enabled on a client.
+		dtls.VerifyPeerCertificate = nil
 		opts = append(opts, grpc.WithTransportCredentials(credentials.NewTransportCredential(dtls)))
 	} else {
 		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
