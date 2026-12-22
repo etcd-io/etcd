@@ -9,6 +9,7 @@ message Lease {
   int64 ID = 1;
   int64 TTL = 2;
   int64 RemainingTTL = 3;
+  int64 CheckpointGeneration = 4;
 }
 
 message LeaseInternalRequest {
