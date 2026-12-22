@@ -105,7 +105,7 @@ func isSerializable(request model.EtcdRequest, response model.MaybeEtcdResponse)
 		return false
 	}
 	// Test range requests about stale revision
-	if request.Type == model.Range && request.Range.Revision != 0 {
+	if request.Type == model.Range && request.Range.Revision > 0 {
 		return true
 	}
 	return false
