@@ -6,7 +6,7 @@ local g = import 'g.libsonnet';
     base(title, targets):
       stat.new(title)
       + stat.queryOptions.withTargets(targets)
-      + stat.queryOptions.withInterval('1m'),
+      + stat.queryOptions.withInterval('$interval'),
     up(title, targets):
       self.base(title, targets)
       + stat.options.withColorMode('none')
@@ -26,7 +26,7 @@ local g = import 'g.libsonnet';
     base(title, targets):
       timeSeries.new(title)
       + timeSeries.queryOptions.withTargets(targets)
-      + timeSeries.queryOptions.withInterval('1m')
+      + timeSeries.queryOptions.withInterval('$interval')
       + custom.withLineWidth(2)
       + custom.withFillOpacity(0)
       + custom.withShowPoints('never'),
