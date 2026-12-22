@@ -123,6 +123,67 @@ func TestInitialCheck(t *testing.T) {
 	}
 }
 
+func TestSnapshotCheck(t *testing.T) {
+	tcs := []struct {
+		name          string
+		hasher        fakeHasher
+		expectError   bool
+		expectActions []string
+	}{
+		{
+			name: "No peers to compare with (best effort, passes)",
+			hasher: fakeHasher{
+				hashByRevResponses: []hashByRev{{hash: mvcc.KeyValueHash{Revision: 10}}},
+			},
+			expectActions: []string{"MemberID()", "ReqTimeout()", "HashByRev(0)", "PeerHashByRev(10)", "MemberID()"},
+		},
+		{
+			name:          "Error getting local hash",
+			hasher:        fakeHasher{hashByRevResponses: []hashByRev{{err: fmt.Errorf("error getting hash")}}},
+			expectActions: []string{"MemberID()", "ReqTimeout()", "HashByRev(0)", "MemberID()"},
+			expectError:   true,
+		},
+		{
+			name:          "Peer returned same hash",
+			hasher:        fakeHasher{hashByRevResponses: []hashByRev{{hash: mvcc.KeyValueHash{Hash: 1}}}, peerHashes: []*peerHashKVResp{{resp: &pb.HashKVResponse{Header: &pb.ResponseHeader{}, Hash: 1}}}},
+			expectActions: []string{"MemberID()", "ReqTimeout()", "HashByRev(0)", "PeerHashByRev(0)", "MemberID()", "MemberID()"},
+		},
+		{
+			// confirmed corruption: different hash at the same compact revision
+			// must fail the snapshot check so the caller can fail closed
+			name:          "Peer returned different hash with same compaction rev",
+			hasher:        fakeHasher{hashByRevResponses: []hashByRev{{hash: mvcc.KeyValueHash{Hash: 1, CompactRevision: 1}}}, peerHashes: []*peerHashKVResp{{resp: &pb.HashKVResponse{Header: &pb.ResponseHeader{}, Hash: 2, CompactRevision: 1}}}},
+			expectActions: []string{"MemberID()", "ReqTimeout()", "HashByRev(0)", "PeerHashByRev(0)", "MemberID()", "MemberID()"},
+			expectError:   true,
+		},
+		{
+			// different compact revision is inconclusive, not corruption
+			name:          "Peer returned different hash and compaction rev",
+			hasher:        fakeHasher{hashByRevResponses: []hashByRev{{hash: mvcc.KeyValueHash{Hash: 1, CompactRevision: 1}}}, peerHashes: []*peerHashKVResp{{resp: &pb.HashKVResponse{Header: &pb.ResponseHeader{}, Hash: 2, CompactRevision: 2}}}},
+			expectActions: []string{"MemberID()", "ReqTimeout()", "HashByRev(0)", "PeerHashByRev(0)", "MemberID()", "MemberID()"},
+		},
+		{
+			// peer compacted past the snapshot revision: inconclusive
+			name:          "Peer returned ErrCompacted",
+			hasher:        fakeHasher{peerHashes: []*peerHashKVResp{{err: rpctypes.ErrCompacted}}},
+			expectActions: []string{"MemberID()", "ReqTimeout()", "HashByRev(0)", "PeerHashByRev(0)", "MemberID()", "MemberID()"},
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			monitor := corruptionChecker{
+				lg:     zaptest.NewLogger(t),
+				hasher: &tc.hasher,
+			}
+			err := monitor.SnapshotCheck()
+			if gotError := err != nil; gotError != tc.expectError {
+				t.Errorf("Unexpected error, got: %v, expected?: %v", err, tc.expectError)
+			}
+			assert.Equal(t, tc.expectActions, tc.hasher.actions)
+		})
+	}
+}
+
 func TestPeriodicCheck(t *testing.T) {
 	tcs := []struct {
 		name          string
@@ -505,6 +566,22 @@ func (f *fakeHasher) LinearizableReadNotify(ctx context.Context) error {
 func (f *fakeHasher) TriggerCorruptAlarm(memberID types.ID) {
 	f.actions = append(f.actions, fmt.Sprintf("TriggerCorruptAlarm(%d)", memberID))
 	f.alarmTriggered = true
+}
+
+// fakeCorruptionChecker implements the CorruptionChecker interface for tests
+// that drive applySnapshot or NewServer with hand-built EtcdServer values.
+type fakeCorruptionChecker struct {
+	snapshotCheckErr   error
+	snapshotCheckCalls int
+}
+
+func (f *fakeCorruptionChecker) InitialCheck() error  { return nil }
+func (f *fakeCorruptionChecker) PeriodicCheck() error { return nil }
+func (f *fakeCorruptionChecker) CompactHashCheck()    {}
+
+func (f *fakeCorruptionChecker) SnapshotCheck() error {
+	f.snapshotCheckCalls++
+	return f.snapshotCheckErr
 }
 
 func TestHashKVHandler(t *testing.T) {
