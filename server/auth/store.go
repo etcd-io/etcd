@@ -918,6 +918,18 @@ func (as *authStore) IsAdminPermitted(authInfo *AuthInfo) error {
 		return ErrUserEmpty
 	}
 
+	// Same staleness check as isOpPermitted: a token issued before the latest
+	// auth change (for example a password change) must not stay valid.
+	rev := as.Revision()
+	if authInfo.Revision != 0 && authInfo.Revision < rev {
+		as.lg.Warn("request auth revision is less than current node auth revision",
+			zap.Uint64("current node auth revision", rev),
+			zap.Uint64("request auth revision", authInfo.Revision),
+			zap.String("user-name", authInfo.Username),
+			zap.Error(ErrAuthOldRevision))
+		return ErrAuthOldRevision
+	}
+
 	tx := as.be.ReadTx()
 	tx.RLock()
 	defer tx.RUnlock()

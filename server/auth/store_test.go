@@ -923,27 +923,33 @@ func TestIsAdminPermitted(t *testing.T) {
 	as, tearDown := setupAuthStore(t)
 	defer tearDown(t)
 
-	err := as.IsAdminPermitted(&AuthInfo{Username: "root", Revision: 1})
+	err := as.IsAdminPermitted(&AuthInfo{Username: "root", Revision: as.Revision()})
 	if err != nil {
 		t.Errorf("expected nil, got %v", err)
 	}
 
 	// invalid user
-	err = as.IsAdminPermitted(&AuthInfo{Username: "rooti", Revision: 1})
+	err = as.IsAdminPermitted(&AuthInfo{Username: "rooti", Revision: as.Revision()})
 	if !errors.Is(err, ErrUserNotFound) {
 		t.Errorf("expected %v, got %v", ErrUserNotFound, err)
 	}
 
 	// empty user
-	err = as.IsAdminPermitted(&AuthInfo{Username: "", Revision: 1})
+	err = as.IsAdminPermitted(&AuthInfo{Username: "", Revision: as.Revision()})
 	if !errors.Is(err, ErrUserEmpty) {
 		t.Errorf("expected %v, got %v", ErrUserEmpty, err)
 	}
 
 	// non-admin user
-	err = as.IsAdminPermitted(&AuthInfo{Username: "foo", Revision: 1})
+	err = as.IsAdminPermitted(&AuthInfo{Username: "foo", Revision: as.Revision()})
 	if !errors.Is(err, ErrPermissionDenied) {
 		t.Errorf("expected %v, got %v", ErrPermissionDenied, err)
+	}
+
+	// stale token, issued before the latest auth change
+	err = as.IsAdminPermitted(&AuthInfo{Username: "root", Revision: as.Revision() - 1})
+	if !errors.Is(err, ErrAuthOldRevision) {
+		t.Errorf("expected %v, got %v", ErrAuthOldRevision, err)
 	}
 
 	// disabled auth should return nil
