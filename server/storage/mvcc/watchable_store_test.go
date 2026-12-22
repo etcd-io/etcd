@@ -544,6 +544,81 @@ func TestWatchNoEventLossOnCompact(t *testing.T) {
 	}
 }
 
+func TestWatchCompactedRemovedWhenCapped(t *testing.T) {
+	oldChanBufLen, oldMaxWatchersPerSync := chanBufLen, maxWatchersPerSync
+	defer func() {
+		chanBufLen, maxWatchersPerSync = oldChanBufLen, oldMaxWatchersPerSync
+	}()
+
+	setup := func(t *testing.T, bufLen, maxPerSync int) (*watchableStore, WatchStream, int64) {
+		t.Helper()
+		b, _ := betesting.NewDefaultTmpBackend(t)
+		s := newWatchableStore(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
+		t.Cleanup(func() { cleanup(s, b) })
+		chanBufLen, maxWatchersPerSync = bufLen, maxPerSync
+		for i := 0; i < 6; i++ {
+			s.Put([]byte("foo"), []byte("bar"), lease.NoLease)
+		}
+		compactRev := int64(5)
+		_, err := s.Compact(traceutil.TODO(), compactRev)
+		require.NoError(t, err)
+		w := s.NewWatchStream()
+		t.Cleanup(func() { w.Close() })
+		return s, w, compactRev
+	}
+
+	t.Run("point and range watchers across batches", func(t *testing.T) {
+		s, w, compactRev := setup(t, 16, 3)
+		specs := []struct {
+			id       WatchID
+			key, end []byte
+		}{
+			{0, []byte("foo"), nil},
+			{1, []byte("a"), []byte("z")},
+			{2, []byte("a"), []byte("z")},
+			{3, []byte("b"), []byte("y")},
+		}
+		for _, sp := range specs {
+			_, err := w.Watch(t.Context(), sp.id, sp.key, sp.end, 1)
+			require.NoError(t, err)
+		}
+
+		require.Equal(t, 1, s.syncWatchers())
+		seen := make(map[WatchID]int)
+		for i := 0; i < maxWatchersPerSync; i++ {
+			resp := <-w.Chan()
+			require.Equal(t, compactRev, resp.CompactRevision)
+			seen[resp.WatchID]++
+		}
+		require.Empty(t, w.Chan())
+
+		require.Equal(t, 0, s.syncWatchers())
+		resp := <-w.Chan()
+		require.Equal(t, compactRev, resp.CompactRevision)
+		seen[resp.WatchID]++
+		require.Len(t, seen, len(specs))
+		require.Equal(t, 0, s.unsynced.ranges.Len())
+		require.Equal(t, 0, s.syncWatchers())
+	})
+
+	t.Run("blocked channel retries next sync", func(t *testing.T) {
+		s, w, compactRev := setup(t, 1, 2)
+		_, err := w.Watch(t.Context(), 0, []byte("foo"), nil, 1)
+		require.NoError(t, err)
+		_, err = w.Watch(t.Context(), 1, []byte("a"), []byte("z"), 1)
+		require.NoError(t, err)
+
+		require.Equal(t, 1, s.syncWatchers())
+		first := <-w.Chan()
+		require.Equal(t, compactRev, first.CompactRevision)
+
+		require.Equal(t, 0, s.syncWatchers())
+		second := <-w.Chan()
+		require.Equal(t, compactRev, second.CompactRevision)
+		require.NotEqual(t, first.WatchID, second.WatchID)
+	})
+}
+
 func TestWatchFutureRev(t *testing.T) {
 	b, _ := betesting.NewDefaultTmpBackend(t)
 	s := New(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
