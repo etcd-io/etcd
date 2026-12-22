@@ -30,9 +30,12 @@ type index interface {
 	Tombstone(key []byte, rev Revision) error
 	Compact(rev int64) map[Revision]struct{}
 	Keep(rev int64) map[Revision]struct{}
+}
 
-	Insert(ki *keyIndex)
-	KeyIndex(ki *keyIndex) *keyIndex
+type indexBuilder interface {
+	Put(key []byte, created, modified Revision, ver int64)
+	Tombstone(key []byte, rev Revision) error
+	Build() index
 }
 
 type treeIndex struct {
@@ -76,12 +79,6 @@ func (ti *treeIndex) unsafeGet(key []byte, atRev int64) (modified, created Revis
 		return Revision{}, Revision{}, 0, ErrRevisionNotFound
 	}
 	return keyi.get(ti.lg, atRev)
-}
-
-func (ti *treeIndex) KeyIndex(keyi *keyIndex) *keyIndex {
-	ti.RLock()
-	defer ti.RUnlock()
-	return ti.keyIndex(keyi)
 }
 
 func (ti *treeIndex) keyIndex(keyi *keyIndex) *keyIndex {
@@ -237,8 +234,88 @@ func (ti *treeIndex) Keep(rev int64) map[Revision]struct{} {
 	return available
 }
 
-func (ti *treeIndex) Insert(ki *keyIndex) {
-	ti.Lock()
-	defer ti.Unlock()
-	ti.tree.ReplaceOrInsert(ki)
+type treeIndexBuilder struct {
+	lg   *zap.Logger
+	init *btree.BTree[*keyIndex]
+
+	// restore the tree index from streaming the unordered index.
+	kiCache    map[string]*keyIndex
+	kiCacheCap int
+}
+
+func newTreeIndexBuilder(lg *zap.Logger) indexBuilder {
+	kiCacheCap := restoreChunkKeys
+
+	return &treeIndexBuilder{
+		lg: lg,
+		init: btree.New(32, func(aki *keyIndex, bki *keyIndex) bool {
+			return aki.Less(bki)
+		}),
+
+		kiCache:    make(map[string]*keyIndex, kiCacheCap),
+		kiCacheCap: kiCacheCap,
+	}
+}
+
+func (b *treeIndexBuilder) Put(key []byte, created, modified Revision, ver int64) {
+	ki, ok := b.find(key)
+	if ok {
+		ki.put(b.lg, modified.Main, modified.Sub)
+		return
+	}
+
+	ki.restore(b.lg, created, modified, ver)
+	b.insert(ki)
+}
+
+func (b *treeIndexBuilder) Tombstone(key []byte, rev Revision) error {
+	ki, ok := b.find(key)
+	if ok {
+		return ki.tombstone(b.lg, rev.Main, rev.Sub)
+	}
+
+	ki.restoreTombstone(b.lg, rev.Main, rev.Sub)
+	b.insert(ki)
+	return nil
+}
+
+func (b *treeIndexBuilder) Build() index {
+	b.kiCache = nil
+
+	ti := b.init
+	b.init = nil
+	return &treeIndex{
+		tree: ti,
+		lg:   b.lg,
+	}
+}
+
+func (b *treeIndexBuilder) insert(ki *keyIndex) {
+	b.init.ReplaceOrInsert(ki)
+	b.kiCache[string(ki.key)] = ki
+}
+
+func (b *treeIndexBuilder) find(key []byte) (*keyIndex, bool) {
+	if ki, ok := b.kiCache[string(key)]; ok {
+		return ki, true
+	}
+
+	// purge kiCache if many keys but still missing in the cache
+	if len(b.kiCache) >= b.kiCacheCap {
+		i := 10
+		for k := range b.kiCache {
+			delete(b.kiCache, k)
+			if i--; i == 0 {
+				break
+			}
+		}
+	}
+
+	// cache miss, fetch from tree index if there
+	ki := &keyIndex{key: key}
+	if idxKey, ok := b.init.Get(ki); ok && idxKey != nil {
+		b.kiCache[string(key)] = idxKey
+		return idxKey, true
+	}
+	return ki, false
 }
