@@ -1653,6 +1653,14 @@ func TestV3RangeStreamCount(t *testing.T) {
 			wantMinRecv: 2,
 		},
 		{
+			name:        "negative limit is unlimited and still chunked",
+			limit:       -1,
+			wantCount:   nKeys,
+			wantMore:    false,
+			wantKeys:    nKeys,
+			wantMinRecv: 2,
+		},
+		{
 			name:        "limit below total truncates with fallback count",
 			limit:       5,
 			wantCount:   nKeys,
