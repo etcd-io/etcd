@@ -34,14 +34,20 @@ const (
 // IsDirWriteable checks if dir is writable by writing and removing a file
 // to dir. It returns nil if dir is writable.
 func IsDirWriteable(dir string) error {
-	f, err := filepath.Abs(filepath.Join(dir, ".touch"))
+	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(f, []byte(""), PrivateFileMode); err != nil {
+	f, err := os.CreateTemp(dir, ".touch")
+	if err != nil {
 		return err
 	}
-	return os.Remove(f)
+	name := f.Name()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	return os.Remove(name)
 }
 
 // TouchDirAll is similar to os.MkdirAll. It creates directories with 0700 permission if any directory

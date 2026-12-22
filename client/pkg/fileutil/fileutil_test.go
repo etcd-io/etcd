@@ -43,6 +43,18 @@ func TestIsDirWriteable(t *testing.T) {
 	require.Errorf(t, IsDirWriteable(tmpdir), "expected IsDirWriteable to error")
 }
 
+func TestIsDirWriteablePreservesExistingTouchFile(t *testing.T) {
+	tmpdir := t.TempDir()
+	want := []byte("user data")
+	touch := filepath.Join(tmpdir, ".touch")
+	require.NoError(t, os.WriteFile(touch, want, PrivateFileMode))
+
+	require.NoError(t, IsDirWriteable(tmpdir))
+	got, err := os.ReadFile(touch)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
 func TestCreateDirAll(t *testing.T) {
 	tmpdir := t.TempDir()
 
