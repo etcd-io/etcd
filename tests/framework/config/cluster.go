@@ -36,6 +36,9 @@ type ClusterConfig struct {
 	StrictReconfigCheck bool
 	AuthToken           string
 	SnapshotCount       uint64
+	// ClientCertAuth makes the server require client certificates and use their
+	// CommonName for authentication. It requires ClientTLS to be ManualTLS.
+	ClientCertAuth bool
 
 	// ClusterContext is used by "e2e" or "integration" to extend the
 	// ClusterConfig. The common test cases shouldn't care about what
