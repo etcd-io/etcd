@@ -15,6 +15,7 @@
 package mvcc
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 
@@ -224,6 +225,10 @@ func (tw *storeTxnWrite) End() {
 }
 
 func (tw *storeTxnWrite) put(key, value []byte, leaseID lease.LeaseID) {
+	// The key is retained by the in-memory index and by the change record that
+	// watchers read, so it must not alias the caller's buffer.
+	key = bytes.Clone(key)
+
 	modRev := tw.beginRev + 1
 	createdRev := modRev
 	oldLease := lease.NoLease
