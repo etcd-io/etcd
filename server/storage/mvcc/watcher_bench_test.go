@@ -30,7 +30,7 @@ func BenchmarkKVWatcherMemoryUsage(b *testing.B) {
 
 	defer cleanup(watchable, be)
 
-	w := watchable.NewWatchStream()
+	w := watchable.NewWatchStream(0)
 	defer w.Close()
 
 	b.ReportAllocs()

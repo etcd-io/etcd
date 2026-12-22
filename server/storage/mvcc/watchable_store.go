@@ -115,13 +115,14 @@ func (s *watchableStore) Close() error {
 	return s.store.Close()
 }
 
-func (s *watchableStore) NewWatchStream() WatchStream {
+func (s *watchableStore) NewWatchStream(maxWatchers uint) WatchStream {
 	watchStreamGauge.Inc()
 	return &watchStream{
-		watchable: s,
-		ch:        make(chan WatchResponse, chanBufLen),
-		cancels:   make(map[WatchID]cancelFunc),
-		watchers:  make(map[WatchID]*watcher),
+		watchable:   s,
+		ch:          make(chan WatchResponse, chanBufLen),
+		cancels:     make(map[WatchID]cancelFunc),
+		watchers:    make(map[WatchID]*watcher),
+		maxWatchers: maxWatchers,
 	}
 }
 
