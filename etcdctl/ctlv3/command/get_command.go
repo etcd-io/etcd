@@ -120,7 +120,7 @@ func getCommandFunc(cmd *cobra.Command, args []string) {
 }
 
 func getGetOp(args []string) (string, []clientv3.OpOption) {
-	if len(args) == 0 {
+	if len(args) == 0 || len(args) > 2 {
 		cobrautl.ExitWithError(cobrautl.ExitBadArgs, fmt.Errorf("get command needs one argument as key and an optional argument as range_end"))
 	}
 
