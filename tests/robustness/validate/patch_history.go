@@ -121,7 +121,9 @@ func patchOperations(
 					}
 					op.Output = model.MaybeEtcdResponse{Persisted: true}
 					if arg.returnTime > 0 {
-						op.Return = min(op.Return, arg.returnTime)
+						op.Return = arg.returnTime
+					} else {
+						op.Return = math.MaxInt64
 					}
 				} else if arg.returnTime > 0 {
 					op.Return = min(op.Return, arg.returnTime)
@@ -139,6 +141,7 @@ func patchOperations(
 		var txnRevision int64
 		var persisted bool
 		var provenPersisted bool
+		patchedReturn := int64(math.MaxInt64)
 		for _, etcdOp := range request.Txn.AllOperations() {
 			switch etcdOp.Type {
 			case model.PutOperation:
@@ -160,7 +163,7 @@ func patchOperations(
 					txnRevision = arg.revision
 				}
 				if arg.returnTime > 0 {
-					op.Return = min(op.Return, arg.returnTime)
+					patchedReturn = min(patchedReturn, arg.returnTime)
 				}
 			case model.DeleteOperation:
 				kv := model.DeleteOptions{Key: etcdOp.Delete.Key}
@@ -181,7 +184,7 @@ func patchOperations(
 					txnRevision = arg.revision
 				}
 				if arg.returnTime > 0 {
-					op.Return = min(op.Return, arg.returnTime)
+					patchedReturn = min(patchedReturn, arg.returnTime)
 				}
 			case model.RangeOperation:
 			default:
@@ -194,6 +197,9 @@ func patchOperations(
 			continue
 		}
 		if (uniqueTxn && persisted) || provenPersisted {
+			// Rewriting a failed request to Persisted means it is no longer handled via lazy pending closure,
+			// so its return time must bound when it could have been persisted (potentially after client timeout).
+			op.Return = patchedReturn
 			if txnRevision != 0 {
 				op.Output = model.MaybeEtcdResponse{Persisted: true, PersistedRevision: txnRevision}
 			} else {
@@ -261,6 +267,13 @@ func uniqueOperationReturnTime(
 	var lastReturnTime int64
 	for _, op := range allOperations {
 		request := op.Input.(model.EtcdRequest)
+		resp := op.Output.(model.MaybeEtcdResponse)
+		// Failed requests may have persisted after the client timed out, so use MaxInt64
+		// as their initial upper bound when computing persisted return-time bounds.
+		opReturn := op.Return
+		if resp.Error != "" {
+			opReturn = math.MaxInt64
+		}
 		switch request.Type {
 		case model.Txn:
 			for _, etcdOp := range request.Txn.AllOperations() {
@@ -270,16 +283,16 @@ func uniqueOperationReturnTime(
 					if clientPutCount[kv] > 1 {
 						continue
 					}
-					if returnTime, ok := putTimes[kv]; !ok || returnTime > op.Return {
-						putTimes[kv] = op.Return
+					if returnTime, ok := putTimes[kv]; !ok || returnTime > opReturn {
+						putTimes[kv] = opReturn
 					}
 				case model.DeleteOperation:
 					kv := model.DeleteOptions{Key: etcdOp.Delete.Key}
 					if clientDeleteCount[kv] > 1 {
 						continue
 					}
-					if returnTime, ok := delTimes[kv]; !ok || returnTime > op.Return {
-						delTimes[kv] = op.Return
+					if returnTime, ok := delTimes[kv]; !ok || returnTime > opReturn {
+						delTimes[kv] = opReturn
 					}
 				}
 			}
@@ -290,15 +303,15 @@ func uniqueOperationReturnTime(
 			if clientCompactCount[*request.Compact] > 1 {
 				continue
 			}
-			if returnTime, ok := compactTimes[*request.Compact]; !ok || returnTime > op.Return {
-				compactTimes[*request.Compact] = op.Return
+			if returnTime, ok := compactTimes[*request.Compact]; !ok || returnTime > opReturn {
+				compactTimes[*request.Compact] = opReturn
 			}
 		case model.Defragment:
 		default:
 			panic(fmt.Sprintf("Unknown request type: %q", request.Type))
 		}
-		if op.Return > lastReturnTime {
-			lastReturnTime = op.Return
+		if opReturn > lastReturnTime {
+			lastReturnTime = opReturn
 		}
 	}
 
