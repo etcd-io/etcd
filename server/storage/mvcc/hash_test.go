@@ -232,3 +232,39 @@ func TestHasherStoreFull(t *testing.T) {
 		t.Errorf("Didn't expect error for new revision, err: %v", err)
 	}
 }
+
+func TestCompactZeroHashByRev(t *testing.T) {
+	b, _ := betesting.NewDefaultTmpBackend(t)
+	lg := zaptest.NewLogger(t)
+	s := NewStore(lg, b, &lease.FakeLessor{}, StoreConfig{})
+	defer func() {
+		s.Close()
+		b.Close()
+	}()
+
+	s.Put([]byte("a"), []byte("1"), lease.NoLease)
+	s.Put([]byte("b"), []byte("2"), lease.NoLease)
+	s.Put([]byte("c"), []byte("3"), lease.NoLease)
+
+	ch, err := s.Compact(traceutil.TODO(), 0)
+	require.NoError(t, err)
+	<-ch
+
+	for _, h := range s.HashStorage().Hashes() {
+		assert.NotZero(t, h.Revision, "revision-0 compaction hash must not be cached")
+	}
+
+	hBeforeRestart, curBeforeRestart, err := s.HashStorage().HashByRev(0)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), hBeforeRestart.CompactRevision)
+	assert.Equal(t, curBeforeRestart, hBeforeRestart.Revision)
+
+	// Reopen store on the same backend to simulate member restart.
+	require.NoError(t, s.Close())
+	s = NewStore(lg, b, &lease.FakeLessor{}, StoreConfig{})
+
+	hAfterRestart, curAfterRestart, err := s.HashStorage().HashByRev(0)
+	require.NoError(t, err)
+	assert.Equal(t, curBeforeRestart, curAfterRestart)
+	assert.Equal(t, hBeforeRestart, hAfterRestart)
+}
