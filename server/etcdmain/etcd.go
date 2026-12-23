@@ -29,6 +29,7 @@ import (
 	"go.etcd.io/etcd/client/pkg/v3/types"
 	"go.etcd.io/etcd/pkg/v3/osutil"
 	"go.etcd.io/etcd/server/v3/embed"
+	"go.etcd.io/etcd/server/v3/etcdserver/api/v3discovery"
 	"go.etcd.io/etcd/server/v3/etcdserver/errors"
 )
 
@@ -130,13 +131,7 @@ func startEtcdOrProxyV2(args []string) {
 	if err != nil {
 		var derr *errors.DiscoveryError
 		if errorspkg.As(err, &derr) {
-			lg.Warn(
-				"failed to bootstrap; discovery token was already used",
-				zap.String("discovery-token", cfg.ec.DiscoveryCfg.Token),
-				zap.Strings("discovery-endpoints", cfg.ec.DiscoveryCfg.Endpoints),
-				zap.Error(err),
-			)
-			lg.Warn("do not reuse discovery token; generate a new one to bootstrap a cluster")
+			logDiscoveryError(lg, cfg.ec.DiscoveryCfg.Token, cfg.ec.DiscoveryCfg.Endpoints, err, derr)
 
 			os.Exit(1)
 		}
@@ -250,4 +245,23 @@ func checkSupportArch() {
 
 	lg.Error("Refusing to run etcd on unsupported architecture since ETCD_UNSUPPORTED_ARCH is not set", zap.String("arch", runtime.GOARCH))
 	os.Exit(1)
+}
+
+func logDiscoveryError(lg *zap.Logger, token string, endpoints []string, err error, derr *errors.DiscoveryError) {
+	if errorspkg.Is(derr.Err, v3discovery.ErrFullCluster) {
+		lg.Warn(
+			"failed to bootstrap; discovery token was already used",
+			zap.String("discovery-token", token),
+			zap.Strings("discovery-endpoints", endpoints),
+			zap.Error(err),
+		)
+		lg.Warn("do not reuse discovery token; generate a new one to bootstrap a cluster")
+		return
+	}
+	lg.Warn(
+		"failed to bootstrap",
+		zap.String("discovery-token", token),
+		zap.Strings("discovery-endpoints", endpoints),
+		zap.Error(err),
+	)
 }
