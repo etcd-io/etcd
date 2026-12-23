@@ -64,51 +64,6 @@ func TestDataReports(t *testing.T) {
 	}
 }
 
-func TestIsSerializable(t *testing.T) {
-	tcs := []struct {
-		name     string
-		request  model.EtcdRequest
-		response model.MaybeEtcdResponse
-		expected bool
-	}{
-		{
-			name:     "Negative revision",
-			request:  rangeRequest("a", "z", -1, 0),
-			response: rangeResponse(0),
-			expected: false,
-		},
-		{
-			name:     "Zero revision",
-			request:  rangeRequest("a", "z", 0, 0),
-			response: rangeResponse(0),
-			expected: false,
-		},
-		{
-			name:     "Positive revision",
-			request:  rangeRequest("a", "z", 2, 0),
-			response: rangeResponse(0),
-			expected: true,
-		},
-		{
-			name:     "Range with error",
-			request:  rangeRequest("a", "z", 2, 0),
-			response: errorResponse(model.ErrEtcdFutureRev),
-			expected: false,
-		},
-		{
-			name:     "Non-Range request",
-			request:  putRequest("a", "1"),
-			response: txnResponse(2, model.EtcdOperationResult{}),
-			expected: false,
-		},
-	}
-	for _, tc := range tcs {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.expected, isSerializable(tc.request, tc.response))
-		})
-	}
-}
-
 func TestValidateAndReturnVisualize(t *testing.T) {
 	tcs := []struct {
 		name              string
@@ -170,6 +125,13 @@ func TestValidateAndReturnVisualize(t *testing.T) {
 							Call:     300,
 							Output:   txnResponse(2, model.EtcdOperationResult{}),
 							Return:   400,
+						},
+						{
+							ClientId: 0,
+							Input:    rangeRequest("key", "", -1, 0),
+							Call:     500,
+							Output:   getValueResponse(2, "key", "value", 2, 1),
+							Return:   600,
 						},
 					},
 					Watch: []model.WatchOperation{
