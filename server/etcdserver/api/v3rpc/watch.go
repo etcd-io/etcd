@@ -416,7 +416,7 @@ func (sws *serverWatchStream) rangePrevKV(ev *mvccpb.Event) (*mvccpb.KeyValue, i
 	defer txn.End()
 	r, err := txn.Range(context.TODO(), ev.Kv.Key, nil, mvcc.RangeOptions{Rev: ev.Kv.ModRevision - 1})
 	if errors.Is(err, mvcc.ErrCompacted) {
-		return nil, txn.FirstRev()
+		return nil, txn.FirstRev() + 1
 	}
 	if err != nil || len(r.KVs) == 0 {
 		return nil, 0

@@ -529,7 +529,7 @@ func TestWatchPrevKVCompacted(t *testing.T) {
 	require.True(t, ok, "expected wresp, but got closed channel")
 	require.ErrorIs(t, wresp.Err(), rpctypes.ErrCompacted)
 	require.True(t, wresp.Canceled)
-	require.Equal(t, rev, wresp.CompactRevision)
+	require.Equal(t, rev+1, wresp.CompactRevision)
 	require.Empty(t, wresp.Events)
 
 	_, err = cli.Put(t.Context(), "foo", "v3")
