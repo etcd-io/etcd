@@ -486,7 +486,6 @@ func (sws *serverWatchStream) sendLoop() {
 				if needPrevKV && !IsCreateEvent(evs[i]) {
 					prevKV, compactRev := sws.rangePrevKV(evs[i])
 					if compactRev != 0 {
-						events = events[:i]
 						prevKVCompactRev = compactRev
 						break
 					}
@@ -497,6 +496,10 @@ func (sws *serverWatchStream) sendLoop() {
 			}
 
 			if prevKVCompactRev != 0 {
+				// like a regular compacted watch, the cancel response carries
+				// no events, so a revision is never delivered partially
+				mvcc.ReportEventReceived(len(evs))
+				evs, events = nil, nil
 				wresp.CompactRevision = prevKVCompactRev
 				sws.cancelWatch(wresp.WatchID)
 				compacted[wresp.WatchID] = struct{}{}
@@ -582,7 +585,11 @@ func (sws *serverWatchStream) sendLoop() {
 				continue
 			}
 			if c.Created {
-				delete(compacted, wid)
+				// a known id being created again was reused by the client; an
+				// unknown one may have been canceled before it was announced
+				if _, ok := ids[wid]; ok {
+					delete(compacted, wid)
+				}
 				// flush buffered events
 				ids[wid] = struct{}{}
 				for _, v := range pending[wid] {

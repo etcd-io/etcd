@@ -542,6 +542,68 @@ func TestWatchPrevKVCompacted(t *testing.T) {
 	}
 }
 
+// A prevKV watch restarted at the returned CompactRevision gets the
+// following events with their prevKV, and create events at the compact
+// revision don't need one.
+func TestWatchPrevKVCompactedRestart(t *testing.T) {
+	integration.BeforeTest(t)
+
+	clus := integration.NewCluster(t, &integration.ClusterConfig{Size: 1})
+	defer clus.Terminate(t)
+
+	cli := clus.RandClient()
+	for _, v := range []string{"v1", "v2", "v3"} { // rev 2, 3, 4
+		_, err := cli.Put(t.Context(), "foo", v)
+		require.NoError(t, err)
+	}
+	_, err := cli.Put(t.Context(), "bar", "v1") // rev 5
+	require.NoError(t, err)
+	_, err = cli.Compact(t.Context(), 3)
+	require.NoError(t, err)
+
+	wresp := <-cli.Watch(t.Context(), "foo", clientv3.WithRev(3), clientv3.WithPrevKV())
+	require.ErrorIs(t, wresp.Err(), rpctypes.ErrCompacted)
+	require.Equal(t, int64(4), wresp.CompactRevision)
+
+	wresp = <-cli.Watch(t.Context(), "foo", clientv3.WithRev(wresp.CompactRevision), clientv3.WithPrevKV())
+	require.NoError(t, wresp.Err())
+	require.Len(t, wresp.Events, 1)
+	require.Equal(t, "v2", string(wresp.Events[0].PrevKv.Value))
+
+	_, err = cli.Compact(t.Context(), 5)
+	require.NoError(t, err)
+	wresp = <-cli.Watch(t.Context(), "bar", clientv3.WithRev(5), clientv3.WithPrevKV())
+	require.NoError(t, wresp.Err())
+	require.Len(t, wresp.Events, 1)
+	require.Nil(t, wresp.Events[0].PrevKv)
+}
+
+// The cancel must not deliver part of a revision.
+func TestWatchPrevKVCompactedTxn(t *testing.T) {
+	integration.BeforeTest(t)
+
+	clus := integration.NewCluster(t, &integration.ClusterConfig{Size: 1})
+	defer clus.Terminate(t)
+
+	cli := clus.RandClient()
+	_, err := cli.Put(t.Context(), "foo", "v1") // rev 2
+	require.NoError(t, err)
+	// creates come first, so their events don't need prevKV
+	_, err = cli.Txn(t.Context()).Then(
+		clientv3.OpPut("a", "v1"),
+		clientv3.OpPut("b", "v1"),
+		clientv3.OpPut("foo", "v2"),
+	).Commit() // rev 3
+	require.NoError(t, err)
+	_, err = cli.Compact(t.Context(), 3)
+	require.NoError(t, err)
+
+	wresp := <-cli.Watch(t.Context(), "", clientv3.WithPrefix(), clientv3.WithRev(3), clientv3.WithPrevKV())
+	require.ErrorIs(t, wresp.Err(), rpctypes.ErrCompacted)
+	require.Equal(t, int64(4), wresp.CompactRevision)
+	require.Empty(t, wresp.Events)
+}
+
 func TestWatchWithProgressNotify2(t *testing.T)       { testWatchWithProgressNotify(t, true) }
 func TestWatchWithProgressNotifyNoEvent(t *testing.T) { testWatchWithProgressNotify(t, false) }
 
