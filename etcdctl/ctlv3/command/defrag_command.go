@@ -29,6 +29,7 @@ func NewDefragCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "defrag",
 		Short:   "Defragments the storage of the etcd members with given endpoints",
+		Args:    cobra.NoArgs,
 		Run:     defragCommandFunc,
 		GroupID: groupClusterMaintenanceID,
 	}
