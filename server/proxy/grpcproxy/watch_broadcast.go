@@ -59,8 +59,10 @@ func newWatchBroadcast(lg *zap.Logger, wp *watchProxy, w *watcher, update func(*
 			clientv3.WithRange(w.wr.end),
 			clientv3.WithProgressNotify(),
 			clientv3.WithRev(wb.nextrev),
-			clientv3.WithPrevKV(),
 			clientv3.WithCreatedNotify(),
+		}
+		if w.wr.prevKV {
+			opts = append(opts, clientv3.WithPrevKV())
 		}
 
 		cctx = withClientAuthToken(cctx, w.wps.stream.Context())

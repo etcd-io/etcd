@@ -25,6 +25,7 @@ import (
 
 type watchRange struct {
 	key, end string
+	prevKV   bool
 }
 
 func (wr *watchRange) valid() bool {
