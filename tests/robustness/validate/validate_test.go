@@ -126,6 +126,13 @@ func TestValidateAndReturnVisualize(t *testing.T) {
 							Output:   txnResponse(2, model.EtcdOperationResult{}),
 							Return:   400,
 						},
+						{
+							ClientId: 0,
+							Input:    rangeRequest("key", "", -1, 0),
+							Call:     500,
+							Output:   getValueResponse(2, "key", "value", 2, 1),
+							Return:   600,
+						},
 					},
 					Watch: []model.WatchOperation{
 						{
