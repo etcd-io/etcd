@@ -88,6 +88,18 @@ var (
 	// UniqueCount integration test is used to set unique member ids
 	UniqueCount = int32(0)
 
+	// memberNewEtcdServer is etcdserver.NewServer by default and may be
+	// replaced in tests (same package) to inject member launch failures.
+	memberNewEtcdServer = etcdserver.NewServer
+
+	// launchSyncHook, if set, is called after a member etcdserver is created
+	// and before it is stored in Member.Server. It is used by tests to
+	// synchronize Launch with Close.
+	launchSyncHook func(m *Member, srv *etcdserver.EtcdServer)
+
+	// clusterTerminateTestHook, if set, is called at the beginning of Cluster.Terminate.
+	clusterTerminateTestHook func(testutil.TB)
+
 	TestTLSInfo = transport.TLSInfo{
 		KeyFile:        testutils.MustAbsPath("../fixtures/server.key.insecure"),
 		CertFile:       testutils.MustAbsPath("../fixtures/server.crt"),
@@ -213,16 +225,22 @@ func (c *Cluster) fillClusterForMembers() error {
 
 func (c *Cluster) Launch(t testutil.TB) {
 	t.Logf("Launching new cluster...")
-	errc := make(chan error)
+	errc := make(chan error, len(c.Members))
+	var launchWG sync.WaitGroup
+	launchWG.Add(len(c.Members))
 	for _, m := range c.Members {
 		// Members are launched in separate goroutines because if they boot
 		// using discovery url, they have to wait for others to register to continue.
 		go func(m *Member) {
+			defer launchWG.Done()
 			errc <- m.Launch()
 		}(m)
 	}
 	for range c.Members {
 		if err := <-errc; err != nil {
+			// Wait until every member finishes Launch so Terminate does not
+			// call Close while another goroutine is still updating Member.Server.
+			launchWG.Wait()
 			c.Terminate(t)
 			t.Fatalf("error setting up member: %v", err)
 		}
@@ -961,9 +979,14 @@ func (m *Member) Launch() error {
 		zap.Strings("listen-client-urls", m.ClientURLs.StringSlice()),
 		zap.String("grpc-url", m.GRPCURL),
 	)
-	var err error
-	if m.Server, err = etcdserver.NewServer(m.ServerConfig); err != nil {
+	srv, err := memberNewEtcdServer(m.ServerConfig)
+	if err != nil {
 		return fmt.Errorf("failed to initialize the etcd server: %w", err)
+	}
+	if launchSyncHook != nil {
+		launchSyncHook(m, srv)
+	} else {
+		m.Server = srv
 	}
 	m.Server.Start()
 
@@ -1412,6 +1435,9 @@ func (c *Cluster) TakeClient(idx int) {
 }
 
 func (c *Cluster) Terminate(t testutil.TB) {
+	if clusterTerminateTestHook != nil {
+		clusterTerminateTestHook(t)
+	}
 	if t != nil {
 		t.Logf("========= Cluster termination started =====================")
 	}
