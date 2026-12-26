@@ -15,6 +15,7 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -24,6 +25,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"go.uber.org/zap"
 )
 
 const (
@@ -67,14 +70,16 @@ func newTLSListener(l net.Listener, tlsinfo *TLSInfo, check tlsCheckFunc) (net.L
 	}
 
 	if len(tlsinfo.CRLFile) > 0 {
+		crlFile := tlsinfo.CRLFile
+		lg := tlsinfo.Logger
 		prevCheck := check
 		check = func(ctx context.Context, tlsConn *tls.Conn) error {
 			if err := prevCheck(ctx, tlsConn); err != nil {
 				return err
 			}
 			st := tlsConn.ConnectionState()
-			if certs := st.PeerCertificates; len(certs) > 0 {
-				return checkCRL(tlsinfo.CRLFile, certs)
+			if len(st.VerifiedChains) > 0 {
+				return checkCRL(crlFile, st.VerifiedChains, lg, time.Now())
 			}
 			return nil
 		}
@@ -175,14 +180,16 @@ func (l *tlsListener) acceptLoop() {
 }
 
 // ConfigureCRLVerification appends a VerifyConnection hook to cfg that
-// rejects any peer certificate whose serial number appears in the CRL file
-// configured on info. It is a no-op when CRLFile is empty. Any existing
+// rejects any peer certificate in cs.VerifiedChains whose serial number
+// appears in a valid CRL file configured on info. It is a no-op when
+// CRLFile is empty or cs.VerifiedChains is empty. Any existing
 // VerifyConnection hook is called first and its error short-circuits.
 func (info TLSInfo) ConfigureCRLVerification(cfg *tls.Config) {
 	if len(info.CRLFile) == 0 {
 		return
 	}
 	crlFile := info.CRLFile
+	lg := info.Logger
 	prev := cfg.VerifyConnection
 	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
 		if prev != nil {
@@ -190,32 +197,101 @@ func (info TLSInfo) ConfigureCRLVerification(cfg *tls.Config) {
 				return err
 			}
 		}
-		if len(cs.PeerCertificates) == 0 {
+		if len(cs.VerifiedChains) == 0 {
 			return nil
 		}
-		return checkCRL(crlFile, cs.PeerCertificates)
+		return checkCRL(crlFile, cs.VerifiedChains, lg, time.Now())
 	}
 }
 
-func checkCRL(crlPath string, cert []*x509.Certificate) error {
-	// TODO: cache
+func parseCRLFile(crlPath string) (*x509.RevocationList, error) {
 	crlBytes, err := os.ReadFile(crlPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	certList, err := x509.ParseRevocationList(crlBytes)
+	return x509.ParseRevocationList(crlBytes)
+}
+
+func checkCRL(crlPath string, verifiedChains [][]*x509.Certificate, lg *zap.Logger, now time.Time) error {
+	// TODO: cache
+	certList, err := parseCRLFile(crlPath)
 	if err != nil {
 		return err
 	}
-	revokedSerials := make(map[string]struct{})
+	if lg == nil {
+		lg = zap.NewNop()
+	}
+	if len(verifiedChains) == 0 {
+		return nil
+	}
+	revokedSerials := make(map[string]struct{}, len(certList.RevokedCertificateEntries))
 	for _, rc := range certList.RevokedCertificateEntries {
 		revokedSerials[string(rc.SerialNumber.Bytes())] = struct{}{}
 	}
-	for _, c := range cert {
-		serial := string(c.SerialNumber.Bytes())
-		if _, ok := revokedSerials[serial]; ok {
-			return fmt.Errorf("transport: certificate serial %x revoked", serial)
+	matchedIssuer := false
+	verifiedIssuer := false
+	var lastSigErr error
+	for _, chain := range verifiedChains {
+		if len(chain) == 0 {
+			continue
 		}
+		var start, end int
+		selfSignedOnly := false
+		if len(chain) == 1 {
+			c := chain[0]
+			// Use raw self-signature check because SelfCert sets KeyUsageCRLSign without KeyUsageCertSign.
+			if !bytes.Equal(c.RawIssuer, c.RawSubject) || c.CheckSignature(c.SignatureAlgorithm, c.RawTBSCertificate, c.Signature) != nil {
+				continue
+			}
+			start, end = 0, 1
+			selfSignedOnly = true
+		} else {
+			start, end = 0, len(chain)-1
+		}
+		for i := start; i < end; i++ {
+			c := chain[i]
+			issuer := c
+			if !selfSignedOnly {
+				issuer = chain[i+1]
+			}
+			if !bytes.Equal(certList.RawIssuer, c.RawIssuer) {
+				continue
+			}
+			matchedIssuer = true
+			if err := certList.CheckSignatureFrom(issuer); err != nil {
+				lastSigErr = err
+				continue
+			}
+			verifiedIssuer = true
+			if !certList.ThisUpdate.IsZero() && now.Before(certList.ThisUpdate) {
+				lg.Warn("ignoring CRL that is not yet valid",
+					zap.String("crl-file", crlPath),
+					zap.Time("this-update", certList.ThisUpdate),
+					zap.Time("now", now))
+				return nil
+			}
+			if !certList.NextUpdate.IsZero() && !now.Before(certList.NextUpdate) {
+				lg.Warn("ignoring expired CRL",
+					zap.String("crl-file", crlPath),
+					zap.Time("next-update", certList.NextUpdate),
+					zap.Time("now", now))
+				return nil
+			}
+			serial := string(c.SerialNumber.Bytes())
+			if _, ok := revokedSerials[serial]; ok {
+				return fmt.Errorf("transport: certificate serial %x revoked", serial)
+			}
+		}
+	}
+	if !matchedIssuer {
+		lg.Warn("ignoring CRL whose issuer does not match any verified certificate issuer",
+			zap.String("crl-file", crlPath),
+			zap.String("issuer", certList.Issuer.String()))
+	} else if !verifiedIssuer && lastSigErr != nil {
+		lg.Warn("ignoring CRL with invalid signature",
+			zap.String("crl-file", crlPath),
+			zap.String("issuer", certList.Issuer.String()),
+			zap.Error(lastSigErr))
 	}
 	return nil
 }

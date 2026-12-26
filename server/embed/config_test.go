@@ -29,6 +29,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 	"sigs.k8s.io/yaml"
 
 	"go.etcd.io/etcd/client/pkg/v3/srv"
@@ -952,4 +953,35 @@ func TestFastLeaseKeepAliveValidate(t *testing.T) {
 			require.Equal(t, tc.expectEnabled, cfg.ServerFeatureGate.Enabled(features.FastLeaseKeepAlive))
 		})
 	}
+}
+
+func TestSetupLoggingWiresTLSLoggerOnlyWithCRL(t *testing.T) {
+	t.Run("without CRL leaves TLS loggers nil", func(t *testing.T) {
+		cfg := NewConfig()
+		require.NoError(t, cfg.setupLogging())
+		require.Nil(t, cfg.ClientTLSInfo.Logger)
+		require.Nil(t, cfg.PeerTLSInfo.Logger)
+	})
+
+	t.Run("with CRL wires server logger when unset", func(t *testing.T) {
+		cfg := NewConfig()
+		cfg.ClientTLSInfo.CRLFile = "/tmp/client.crl"
+		cfg.PeerTLSInfo.CRLFile = "/tmp/peer.crl"
+		require.NoError(t, cfg.setupLogging())
+		require.NotNil(t, cfg.GetLogger())
+		require.Same(t, cfg.GetLogger(), cfg.ClientTLSInfo.Logger)
+		require.Same(t, cfg.GetLogger(), cfg.PeerTLSInfo.Logger)
+	})
+
+	t.Run("with CRL preserves caller-supplied TLS logger", func(t *testing.T) {
+		custom := zap.NewNop()
+		cfg := NewConfig()
+		cfg.ClientTLSInfo.CRLFile = "/tmp/client.crl"
+		cfg.ClientTLSInfo.Logger = custom
+		cfg.PeerTLSInfo.CRLFile = "/tmp/peer.crl"
+		cfg.PeerTLSInfo.Logger = custom
+		require.NoError(t, cfg.setupLogging())
+		require.Same(t, custom, cfg.ClientTLSInfo.Logger)
+		require.Same(t, custom, cfg.PeerTLSInfo.Logger)
+	})
 }
