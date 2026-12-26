@@ -325,7 +325,9 @@ func (d *Demux) resyncLaggingWatchers() {
 
 	for w, nextRev := range d.laggingWatchers {
 		if nextRev < d.minRev {
-			w.Compact(nextRev)
+			// Report the oldest revision still in history so clients resuming from
+			// CompactRevision are not compacted again on every attempt.
+			w.Compact(d.minRev)
 			delete(d.laggingWatchers, w)
 			continue
 		}
