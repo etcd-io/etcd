@@ -302,13 +302,13 @@ func (cx *ctlCtx) prefixArgs(eps []string) []string {
 			fmap["insecure-transport"] = "false"
 			fmap["insecure-skip-tls-verify"] = "true"
 		} else if cx.epc.Cfg.Client.RevokeCerts {
-			fmap["cacert"] = e2e.CaPath
-			fmap["cert"] = e2e.RevokedCertPath
-			fmap["key"] = e2e.RevokedPrivateKeyPath
+			fmap["cacert"] = cx.epc.Cfg.Client.CaFile()
+			fmap["cert"] = cx.epc.Cfg.Client.RevokedCertFile()
+			fmap["key"] = cx.epc.Cfg.Client.RevokedPrivateKeyFile()
 		} else {
-			fmap["cacert"] = e2e.CaPath
-			fmap["cert"] = e2e.CertPath
-			fmap["key"] = e2e.PrivateKeyPath
+			fmap["cacert"] = cx.epc.Cfg.Client.CaFile()
+			fmap["cert"] = cx.epc.Cfg.Client.CertFile()
+			fmap["key"] = cx.epc.Cfg.Client.PrivateKeyFile()
 		}
 	}
 	if cx.user != "" {

@@ -454,6 +454,9 @@ func mustListenCMux(lg *zap.Logger, tlsinfo *transport.TLSInfo) cmux.CMux {
 	}
 	if tlsinfo != nil {
 		tlsinfo.CRLFile = grpcProxyListenCRL
+		if tlsinfo.CRLFile != "" && tlsinfo.Logger == nil {
+			tlsinfo.Logger = lg
+		}
 		if l, err = transport.NewTLSListener(l, tlsinfo); err != nil {
 			lg.Fatal("failed to create TLS listener", zap.Error(err))
 		}

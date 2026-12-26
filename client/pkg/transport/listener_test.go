@@ -15,9 +15,14 @@
 package transport
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"errors"
 	"math/big"
@@ -31,7 +36,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func createSelfCert(t *testing.T) (*TLSInfo, error) {
@@ -580,71 +587,233 @@ func TestSocktOptsEmpty(t *testing.T) {
 	}
 }
 
+func writePEMFile(t *testing.T, path, blockType string, der []byte) {
+	t.Helper()
+	err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: blockType, Bytes: der}), 0o600)
+	require.NoError(t, err)
+}
+
+func newTestCA(t *testing.T, cn string) (*x509.Certificate, *ecdsa.PrivateKey) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	return cert, key
+}
+
+func issueTestCert(t *testing.T, parentCert *x509.Certificate, parentKey *ecdsa.PrivateKey, cn string, serial int64, isCA bool) (*x509.Certificate, *ecdsa.PrivateKey) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(serial),
+		Subject:               pkix.Name{CommonName: cn},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  isCA,
+	}
+	if isCA {
+		tmpl.KeyUsage |= x509.KeyUsageCertSign | x509.KeyUsageCRLSign
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, parentCert, &key.PublicKey, parentKey)
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	return cert, key
+}
+
+func createTestCRL(t *testing.T, issuer *x509.Certificate, key *ecdsa.PrivateKey, thisUpdate, nextUpdate time.Time, serials ...*big.Int) []byte {
+	t.Helper()
+	if nextUpdate.IsZero() {
+		return createTestCRLWithoutNextUpdate(t, issuer, key, thisUpdate, serials...)
+	}
+	entries := make([]x509.RevocationListEntry, 0, len(serials))
+	for _, s := range serials {
+		entries = append(entries, x509.RevocationListEntry{
+			SerialNumber:   s,
+			RevocationTime: time.Now().Add(-time.Minute),
+		})
+	}
+	tmpl := &x509.RevocationList{
+		RevokedCertificateEntries: entries,
+		ThisUpdate:                thisUpdate,
+		NextUpdate:                nextUpdate,
+		Number:                    big.NewInt(1),
+	}
+	der, err := x509.CreateRevocationList(rand.Reader, tmpl, issuer, key)
+	require.NoError(t, err)
+	return der
+}
+
+func createTestCRLWithoutNextUpdate(t *testing.T, issuer *x509.Certificate, key *ecdsa.PrivateKey, thisUpdate time.Time, serials ...*big.Int) []byte {
+	t.Helper()
+	type revokedCert struct {
+		SerialNumber   *big.Int
+		RevocationTime time.Time
+	}
+	type tbsCertList struct {
+		Version             int `asn1:"optional,default:0"`
+		Signature           pkix.AlgorithmIdentifier
+		Issuer              asn1.RawValue
+		ThisUpdate          time.Time
+		RevokedCertificates []revokedCert `asn1:"optional"`
+	}
+	type certList struct {
+		TBSCertList        asn1.RawValue
+		SignatureAlgorithm pkix.AlgorithmIdentifier
+		SignatureValue     asn1.BitString
+	}
+	alg := pkix.AlgorithmIdentifier{Algorithm: asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 2}} // ecdsa-with-SHA256
+	revoked := make([]revokedCert, 0, len(serials))
+	for _, s := range serials {
+		revoked = append(revoked, revokedCert{SerialNumber: s, RevocationTime: thisUpdate.UTC()})
+	}
+	tbsDER, err := asn1.Marshal(tbsCertList{
+		Version:             1,
+		Signature:           alg,
+		Issuer:              asn1.RawValue{FullBytes: issuer.RawSubject},
+		ThisUpdate:          thisUpdate.UTC(),
+		RevokedCertificates: revoked,
+	})
+	require.NoError(t, err)
+	digest := sha256.Sum256(tbsDER)
+	sig, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
+	require.NoError(t, err)
+	der, err := asn1.Marshal(certList{
+		TBSCertList:        asn1.RawValue{FullBytes: tbsDER},
+		SignatureAlgorithm: alg,
+		SignatureValue:     asn1.BitString{Bytes: sig, BitLength: len(sig) * 8},
+	})
+	require.NoError(t, err)
+	return der
+}
+
+func tlsCertFrom(t *testing.T, key *ecdsa.PrivateKey, certs ...*x509.Certificate) tls.Certificate {
+	t.Helper()
+	raw := make([][]byte, len(certs))
+	for i, c := range certs {
+		raw[i] = c.Raw
+	}
+	return tls.Certificate{
+		Certificate: raw,
+		PrivateKey:  key,
+		Leaf:        certs[0],
+	}
+}
+
 // TestNewListenerWithACRLFile tests when a revocation list is present.
 func TestNewListenerWithACRLFile(t *testing.T) {
 	clientTLSInfo, err := createSelfCertEx(t, "127.0.0.1", x509.ExtKeyUsageClientAuth)
 	require.NoErrorf(t, err, "unable to create client cert")
 
-	loadFileAsPEM := func(fileName string) []byte {
+	loadFileAsDER := func(fileName string) []byte {
 		loaded, readErr := os.ReadFile(fileName)
 		require.NoErrorf(t, readErr, "unable to read file %q", fileName)
 		block, _ := pem.Decode(loaded)
+		require.NotNilf(t, block, "unable to decode PEM file %q", fileName)
 		return block.Bytes
 	}
 
-	clientCert, err := x509.ParseCertificate(loadFileAsPEM(clientTLSInfo.CertFile))
+	clientCert, err := x509.ParseCertificate(loadFileAsDER(clientTLSInfo.CertFile))
 	require.NoErrorf(t, err, "unable to parse client cert")
+	clientKey, err := x509.ParseECPrivateKey(loadFileAsDER(clientTLSInfo.KeyFile))
+	require.NoErrorf(t, err, "unable to parse client key")
+
+	now := time.Now()
+	otherCA, otherCAKey := newTestCA(t, "unrelated-ca")
+	sameDNCA, sameDNKey := func() (*x509.Certificate, *ecdsa.PrivateKey) {
+		key, gerr := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, gerr)
+		tmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(99),
+			Subject:               clientCert.Subject,
+			NotBefore:             now.Add(-time.Hour),
+			NotAfter:              now.Add(24 * time.Hour),
+			KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+		}
+		der, cerr := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		require.NoError(t, cerr)
+		cert, perr := x509.ParseCertificate(der)
+		require.NoError(t, perr)
+		return cert, key
+	}()
 
 	tests := map[string]struct {
-		expectHandshakeError      bool
-		revokedCertificateEntries []x509.RevocationListEntry
-		revocationListContents    []byte
+		expectStartupError     bool
+		expectHandshakeError   bool
+		expectWarnCount        int
+		expectWarnContains     string
+		revocationListContents []byte
 	}{
 		"empty revocation list": {
-			expectHandshakeError: false,
+			revocationListContents: createTestCRL(t, clientCert, clientKey, now.Add(-time.Minute), now.Add(time.Hour)),
 		},
 		"client cert is revoked": {
-			expectHandshakeError: true,
-			revokedCertificateEntries: []x509.RevocationListEntry{
-				{
-					SerialNumber:   clientCert.SerialNumber,
-					RevocationTime: time.Now(),
-				},
-			},
+			expectHandshakeError:   true,
+			revocationListContents: createTestCRL(t, clientCert, clientKey, now.Add(-time.Minute), now.Add(time.Hour), clientCert.SerialNumber),
+		},
+		"CRL with omitted NextUpdate": {
+			expectHandshakeError:   true,
+			revocationListContents: createTestCRL(t, clientCert, clientKey, now.Add(-time.Minute), time.Time{}, clientCert.SerialNumber),
 		},
 		"invalid CRL file content": {
-			expectHandshakeError:   true,
+			expectStartupError:     true,
 			revocationListContents: []byte("@invalidcontent"),
+		},
+		"CRL signed by unrelated CA with different DN": {
+			expectWarnCount:        1,
+			expectWarnContains:     "issuer does not match",
+			revocationListContents: createTestCRL(t, otherCA, otherCAKey, now.Add(-time.Minute), now.Add(time.Hour), clientCert.SerialNumber),
+		},
+		"CRL signed by unrelated CA with same DN": {
+			expectWarnCount:        1,
+			expectWarnContains:     "invalid signature",
+			revocationListContents: createTestCRL(t, sameDNCA, sameDNKey, now.Add(-time.Minute), now.Add(time.Hour), clientCert.SerialNumber),
+		},
+		"expired CRL": {
+			expectWarnCount:        1,
+			expectWarnContains:     "expired CRL",
+			revocationListContents: createTestCRL(t, clientCert, clientKey, now.Add(-2*time.Hour), now.Add(-time.Hour), clientCert.SerialNumber),
+		},
+		"not-yet-valid CRL": {
+			expectWarnCount:        1,
+			expectWarnContains:     "not yet valid",
+			revocationListContents: createTestCRL(t, clientCert, clientKey, now.Add(time.Hour), now.Add(2*time.Hour), clientCert.SerialNumber),
 		},
 	}
 
 	for testName, test := range tests {
 		t.Run(testName, func(t *testing.T) {
 			tmpdir := t.TempDir()
+			core, observedLogs := observer.New(zap.WarnLevel)
 			tlsInfo, err := createSelfCert(t)
 			require.NoErrorf(t, err, "unable to create server cert")
 			tlsInfo.TrustedCAFile = clientTLSInfo.CertFile
 			tlsInfo.CRLFile = filepath.Join(tmpdir, "revoked.r0")
+			tlsInfo.Logger = zap.New(core)
 
-			cert, err := x509.ParseCertificate(loadFileAsPEM(tlsInfo.CertFile))
+			serverCert, err := x509.ParseCertificate(loadFileAsDER(tlsInfo.CertFile))
 			require.NoErrorf(t, err, "unable to decode server cert")
 
-			key, err := x509.ParseECPrivateKey(loadFileAsPEM(tlsInfo.KeyFile))
-			require.NoErrorf(t, err, "unable to parse server key")
-
-			revocationListContents := test.revocationListContents
-			if len(revocationListContents) == 0 {
-				tmpl := &x509.RevocationList{
-					RevokedCertificateEntries: test.revokedCertificateEntries,
-					ThisUpdate:                time.Now(),
-					NextUpdate:                time.Now().Add(time.Hour),
-					Number:                    big.NewInt(1),
-				}
-				revocationListContents, err = x509.CreateRevocationList(rand.Reader, tmpl, cert, key)
-				require.NoErrorf(t, err, "unable to create revocation list")
-			}
-
-			err = os.WriteFile(tlsInfo.CRLFile, revocationListContents, 0o600)
+			err = os.WriteFile(tlsInfo.CRLFile, test.revocationListContents, 0o600)
 			require.NoErrorf(t, err, "unable to write revocation list")
 
 			chHandshakeFailure := make(chan error, 1)
@@ -654,21 +823,23 @@ func TestNewListenerWithACRLFile(t *testing.T) {
 				}
 			}
 
-			rootCAs := x509.NewCertPool()
-			rootCAs.AddCert(cert)
-
-			clientCert, err := tls.LoadX509KeyPair(clientTLSInfo.CertFile, clientTLSInfo.KeyFile)
-			require.NoErrorf(t, err, "unable to create peer cert")
-
 			ln, err := NewListener("127.0.0.1:0", "https", tlsInfo)
+			if test.expectStartupError {
+				require.Error(t, err, "expected startup error for invalid CRL file")
+				return
+			}
 			require.NoErrorf(t, err, "unable to start listener")
 
-			tlsConfig := &tls.Config{}
-			tlsConfig.InsecureSkipVerify = false
-			tlsConfig.Certificates = []tls.Certificate{clientCert}
-			tlsConfig.RootCAs = rootCAs
+			rootCAs := x509.NewCertPool()
+			rootCAs.AddCert(serverCert)
 
-			tr := &http.Transport{TLSClientConfig: tlsConfig}
+			clientTLSCert, err := tls.LoadX509KeyPair(clientTLSInfo.CertFile, clientTLSInfo.KeyFile)
+			require.NoErrorf(t, err, "unable to create peer cert")
+
+			tr := &http.Transport{TLSClientConfig: &tls.Config{
+				Certificates: []tls.Certificate{clientTLSCert},
+				RootCAs:      rootCAs,
+			}}
 			cli := &http.Client{Transport: tr, Timeout: 5 * time.Second}
 			var wg sync.WaitGroup
 			wg.Add(2)
@@ -682,8 +853,8 @@ func TestNewListenerWithACRLFile(t *testing.T) {
 			chAcceptConn := make(chan net.Conn, 1)
 			go func() {
 				defer wg.Done()
-				conn, err := ln.Accept()
-				if err == nil {
+				conn, aerr := ln.Accept()
+				if aerr == nil {
 					chAcceptConn <- conn
 				}
 			}()
@@ -697,20 +868,400 @@ func TestNewListenerWithACRLFile(t *testing.T) {
 
 			select {
 			case err := <-chHandshakeFailure:
-				if !test.expectHandshakeError {
-					t.Errorf("expecting no handshake error, got: %v", err)
-				}
+				require.Truef(t, test.expectHandshakeError, "expecting no handshake error, got: %v", err)
+				require.ErrorContains(t, err, "revoked")
 			case conn := <-chAcceptConn:
-				if test.expectHandshakeError {
-					t.Errorf("expecting handshake error, got nothing")
-				}
+				require.False(t, test.expectHandshakeError, "expecting handshake error, got nothing")
 				conn.Close()
 			case <-timer.C:
-				t.Error("timed out waiting for closed connection or handshake error")
+				t.Fatal("timed out waiting for closed connection or handshake error")
 			}
 
-			ln.Close()
+			require.NoError(t, ln.Close())
 			wg.Wait()
+
+			warns := observedLogs.FilterLevelExact(zap.WarnLevel).All()
+			require.Len(t, warns, test.expectWarnCount)
+			if test.expectWarnContains != "" {
+				require.Contains(t, warns[0].Message, test.expectWarnContains)
+			}
 		})
 	}
+}
+
+func TestCRLVerificationWithCAChain(t *testing.T) {
+	now := time.Now()
+	caA, caAKey := newTestCA(t, "ca-a")
+	caB, caBKey := newTestCA(t, "ca-b")
+	sameDNAsA, sameDNAsAKey := newTestCA(t, "ca-a")
+
+	serverCert, serverKey := issueTestCert(t, caA, caAKey, "server", 10, false)
+	leafA, leafAKey := issueTestCert(t, caA, caAKey, "leaf-a", 1, false)
+	leafB, leafBKey := issueTestCert(t, caB, caBKey, "leaf-b", 1, false)
+	interA, interAKey := issueTestCert(t, caA, caAKey, "intermediate-a", 20, true)
+	leafViaInter, leafViaInterKey := issueTestCert(t, interA, interAKey, "leaf-via-inter", 21, false)
+
+	modes := []string{"NewTLSListener", "ConfigureCRLVerification"}
+	tests := []struct {
+		name               string
+		trustedCAs         []*x509.Certificate
+		clientChain        []*x509.Certificate
+		clientKey          *ecdsa.PrivateKey
+		crl                []byte
+		expectErr          bool
+		expectWarnCount    int
+		expectWarnContains string
+	}{
+		{
+			name:        "CA-issued leaf revoked by its CA CRL",
+			trustedCAs:  []*x509.Certificate{caA},
+			clientChain: []*x509.Certificate{leafA},
+			clientKey:   leafAKey,
+			crl:         createTestCRL(t, caA, caAKey, now.Add(-time.Minute), now.Add(time.Hour), leafA.SerialNumber),
+			expectErr:   true,
+		},
+		{
+			name:               "CA-issued leaf ignored when CRL is from unrelated CA",
+			trustedCAs:         []*x509.Certificate{caA},
+			clientChain:        []*x509.Certificate{leafA},
+			clientKey:          leafAKey,
+			crl:                createTestCRL(t, caB, caBKey, now.Add(-time.Minute), now.Add(time.Hour), leafA.SerialNumber),
+			expectWarnCount:    1,
+			expectWarnContains: "issuer does not match",
+		},
+		{
+			name:               "CA-issued leaf ignored when CRL has same DN but wrong key",
+			trustedCAs:         []*x509.Certificate{caA},
+			clientChain:        []*x509.Certificate{leafA},
+			clientKey:          leafAKey,
+			crl:                createTestCRL(t, sameDNAsA, sameDNAsAKey, now.Add(-time.Minute), now.Add(time.Hour), leafA.SerialNumber),
+			expectWarnCount:    1,
+			expectWarnContains: "invalid signature",
+		},
+		{
+			name:               "multi-CA trust bundle does not revoke CA-B cert with colliding serial",
+			trustedCAs:         []*x509.Certificate{caA, caB},
+			clientChain:        []*x509.Certificate{leafB},
+			clientKey:          leafBKey,
+			crl:                createTestCRL(t, caA, caAKey, now.Add(-time.Minute), now.Add(time.Hour), leafA.SerialNumber),
+			expectWarnCount:    1,
+			expectWarnContains: "issuer does not match",
+		},
+		{
+			name:        "intermediate CA revoked by root CA CRL",
+			trustedCAs:  []*x509.Certificate{caA},
+			clientChain: []*x509.Certificate{leafViaInter, interA},
+			clientKey:   leafViaInterKey,
+			crl:         createTestCRL(t, caA, caAKey, now.Add(-time.Minute), now.Add(time.Hour), interA.SerialNumber),
+			expectErr:   true,
+		},
+		{
+			name:        "leaf revoked by intermediate CA CRL",
+			trustedCAs:  []*x509.Certificate{caA},
+			clientChain: []*x509.Certificate{leafViaInter, interA},
+			clientKey:   leafViaInterKey,
+			crl:         createTestCRL(t, interA, interAKey, now.Add(-time.Minute), now.Add(time.Hour), leafViaInter.SerialNumber),
+			expectErr:   true,
+		},
+		{
+			name:        "non-revoking root CA CRL on intermediate chain logs no warning",
+			trustedCAs:  []*x509.Certificate{caA},
+			clientChain: []*x509.Certificate{leafViaInter, interA},
+			clientKey:   leafViaInterKey,
+			crl:         createTestCRL(t, caA, caAKey, now.Add(-time.Minute), now.Add(time.Hour), big.NewInt(999)),
+		},
+	}
+
+	for _, mode := range modes {
+		for _, tc := range tests {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				certPath := filepath.Join(dir, "server.crt")
+				keyPath := filepath.Join(dir, "server.key")
+				caPath := filepath.Join(dir, "ca.crt")
+				crlPath := filepath.Join(dir, "test.crl")
+
+				writePEMFile(t, certPath, "CERTIFICATE", serverCert.Raw)
+				serverKeyDER, err := x509.MarshalECPrivateKey(serverKey)
+				require.NoError(t, err)
+				writePEMFile(t, keyPath, "EC PRIVATE KEY", serverKeyDER)
+
+				var caPEM []byte
+				for _, ca := range tc.trustedCAs {
+					caPEM = append(caPEM, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw})...)
+				}
+				require.NoError(t, os.WriteFile(caPath, caPEM, 0o600))
+				require.NoError(t, os.WriteFile(crlPath, tc.crl, 0o600))
+
+				core, observedLogs := observer.New(zap.WarnLevel)
+				chFail := make(chan error, 1)
+				info := &TLSInfo{
+					CertFile:       certPath,
+					KeyFile:        keyPath,
+					TrustedCAFile:  caPath,
+					ClientCertAuth: true,
+					CRLFile:        crlPath,
+					Logger:         zap.New(core),
+					HandshakeFailure: func(_ *tls.Conn, herr error) {
+						if herr != nil {
+							chFail <- herr
+						}
+					},
+				}
+
+				rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+				require.NoError(t, err)
+
+				var ln net.Listener
+				if mode == "NewTLSListener" {
+					ln, err = NewTLSListener(rawLn, info)
+					require.NoError(t, err)
+				} else {
+					cfg, serr := info.ServerConfig()
+					require.NoError(t, serr)
+					info.ConfigureCRLVerification(cfg)
+					ln = tls.NewListener(rawLn, cfg)
+				}
+				defer ln.Close()
+
+				chDone := make(chan error, 1)
+				go func() {
+					conn, aerr := ln.Accept()
+					if aerr != nil {
+						chDone <- aerr
+						return
+					}
+					defer conn.Close()
+					if tlsConn, ok := conn.(*tls.Conn); ok {
+						chDone <- tlsConn.Handshake()
+						return
+					}
+					chDone <- nil
+				}()
+
+				rootCAs := x509.NewCertPool()
+				rootCAs.AddCert(caA)
+				conn, dialErr := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
+					Certificates: []tls.Certificate{tlsCertFrom(t, tc.clientKey, tc.clientChain...)},
+					RootCAs:      rootCAs,
+				})
+				if dialErr == nil {
+					// Under TLS 1.3 the server sends post-handshake alerts on a subsequent read.
+					_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+					_, _ = conn.Read(make([]byte, 1))
+					_ = conn.Close()
+				}
+
+				if mode == "NewTLSListener" {
+					if tc.expectErr {
+						select {
+						case herr := <-chFail:
+							require.ErrorContains(t, herr, "revoked")
+						case aerr := <-chDone:
+							t.Fatalf("expected revocation failure, got accepted connection (err=%v)", aerr)
+						case <-time.After(5 * time.Second):
+							t.Fatal("timed out waiting for revocation failure")
+						}
+					} else {
+						select {
+						case aerr := <-chDone:
+							require.NoError(t, aerr)
+						case herr := <-chFail:
+							t.Fatalf("unexpected handshake failure: %v", herr)
+						case <-time.After(5 * time.Second):
+							t.Fatal("timed out waiting for accepted connection")
+						}
+					}
+				} else {
+					select {
+					case aerr := <-chDone:
+						if tc.expectErr {
+							require.ErrorContains(t, aerr, "revoked")
+						} else {
+							require.NoError(t, aerr)
+						}
+					case <-time.After(5 * time.Second):
+						t.Fatal("timed out waiting for ConfigureCRLVerification handshake")
+					}
+				}
+
+				warns := observedLogs.FilterLevelExact(zap.WarnLevel).All()
+				require.Len(t, warns, tc.expectWarnCount)
+				if tc.expectWarnContains != "" {
+					require.Contains(t, warns[0].Message, tc.expectWarnContains)
+				}
+			})
+		}
+	}
+}
+
+func TestServerConfigValidatesCRLFile(t *testing.T) {
+	now := time.Now()
+	ca, caKey := newTestCA(t, "test-ca")
+	serverCert, serverKey := issueTestCert(t, ca, caKey, "server", 2, false)
+
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "server.crt")
+	keyPath := filepath.Join(dir, "server.key")
+	writePEMFile(t, certPath, "CERTIFICATE", serverCert.Raw)
+	serverKeyDER, err := x509.MarshalECPrivateKey(serverKey)
+	require.NoError(t, err)
+	writePEMFile(t, keyPath, "EC PRIVATE KEY", serverKeyDER)
+
+	emptyCRL := filepath.Join(dir, "empty.crl")
+	require.NoError(t, os.WriteFile(emptyCRL, nil, 0o600))
+	invalidCRL := filepath.Join(dir, "invalid.crl")
+	require.NoError(t, os.WriteFile(invalidCRL, []byte("not a crl"), 0o600))
+	validCRL := filepath.Join(dir, "valid.crl")
+	require.NoError(t, os.WriteFile(validCRL, createTestCRL(t, ca, caKey, now.Add(-time.Minute), now.Add(time.Hour)), 0o600))
+
+	tests := []struct {
+		name      string
+		crlFile   string
+		expectErr bool
+	}{
+		{name: "missing file", crlFile: filepath.Join(dir, "missing.crl"), expectErr: true},
+		{name: "zero-byte file", crlFile: emptyCRL, expectErr: true},
+		{name: "malformed content", crlFile: invalidCRL, expectErr: true},
+		{name: "valid DER CRL", crlFile: validCRL, expectErr: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			info := TLSInfo{
+				CertFile: certPath,
+				KeyFile:  keyPath,
+				CRLFile:  tc.crlFile,
+			}
+			_, serr := info.ServerConfig()
+			if tc.expectErr {
+				require.ErrorContains(t, serr, "invalid CRL file")
+			} else {
+				require.NoError(t, serr)
+			}
+		})
+	}
+}
+
+func TestCRLReplacedWithMalformedContentAfterStartupFailsClosed(t *testing.T) {
+	now := time.Now()
+	ca, caKey := newTestCA(t, "test-ca")
+	serverCert, serverKey := issueTestCert(t, ca, caKey, "server", 2, false)
+	leaf, leafKey := issueTestCert(t, ca, caKey, "leaf", 3, false)
+
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "server.crt")
+	keyPath := filepath.Join(dir, "server.key")
+	caPath := filepath.Join(dir, "ca.crt")
+	crlPath := filepath.Join(dir, "test.crl")
+
+	writePEMFile(t, certPath, "CERTIFICATE", serverCert.Raw)
+	serverKeyDER, err := x509.MarshalECPrivateKey(serverKey)
+	require.NoError(t, err)
+	writePEMFile(t, keyPath, "EC PRIVATE KEY", serverKeyDER)
+	writePEMFile(t, caPath, "CERTIFICATE", ca.Raw)
+	require.NoError(t, os.WriteFile(crlPath, createTestCRL(t, ca, caKey, now.Add(-time.Minute), now.Add(time.Hour)), 0o600))
+
+	chFail := make(chan error, 1)
+	info := &TLSInfo{
+		CertFile:       certPath,
+		KeyFile:        keyPath,
+		TrustedCAFile:  caPath,
+		ClientCertAuth: true,
+		CRLFile:        crlPath,
+		HandshakeFailure: func(_ *tls.Conn, herr error) {
+			if herr != nil {
+				chFail <- herr
+			}
+		},
+	}
+
+	ln, err := NewListener("127.0.0.1:0", "https", info)
+	require.NoError(t, err)
+
+	require.NoError(t, os.WriteFile(crlPath, []byte("corrupted after startup"), 0o600))
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		conn, aerr := ln.Accept()
+		if aerr == nil {
+			conn.Close()
+		}
+	}()
+	defer func() {
+		_ = ln.Close()
+		wg.Wait()
+	}()
+
+	rootCAs := x509.NewCertPool()
+	rootCAs.AddCert(ca)
+	conn, dialErr := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
+		Certificates: []tls.Certificate{tlsCertFrom(t, leafKey, leaf)},
+		RootCAs:      rootCAs,
+	})
+	if dialErr == nil {
+		conn.Close()
+	}
+
+	select {
+	case herr := <-chFail:
+		require.ErrorContains(t, herr, "malformed crl")
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for handshake failure after CRL corruption")
+	}
+}
+
+func TestCheckCRLValidityBoundariesAndMultiChain(t *testing.T) {
+	thisUpdate := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	nextUpdate := thisUpdate.Add(time.Hour)
+	caA, caAKey := newTestCA(t, "ca-a")
+	sameDNWrongKeyCA, sameDNWrongKey := newTestCA(t, "ca-a")
+	leaf, _ := issueTestCert(t, caA, caAKey, "leaf", 7, false)
+
+	crlPath := filepath.Join(t.TempDir(), "boundary.crl")
+	require.NoError(t, os.WriteFile(crlPath, createTestCRL(t, caA, caAKey, thisUpdate, nextUpdate, leaf.SerialNumber), 0o600))
+
+	t.Run("now equal to ThisUpdate is valid", func(t *testing.T) {
+		core, logs := observer.New(zap.WarnLevel)
+		err := checkCRL(crlPath, [][]*x509.Certificate{{leaf, caA}}, zap.New(core), thisUpdate)
+		require.ErrorContains(t, err, "revoked")
+		require.Empty(t, logs.All())
+	})
+
+	t.Run("now equal to NextUpdate is expired per RFC 5280", func(t *testing.T) {
+		core, logs := observer.New(zap.WarnLevel)
+		err := checkCRL(crlPath, [][]*x509.Certificate{{leaf, caA}}, zap.New(core), nextUpdate)
+		require.NoError(t, err)
+		warns := logs.FilterLevelExact(zap.WarnLevel).All()
+		require.Len(t, warns, 1)
+		require.Contains(t, warns[0].Message, "expired CRL")
+	})
+
+	t.Run("multi-chain with wrong key first and valid issuer second logs no warning", func(t *testing.T) {
+		core, logs := observer.New(zap.WarnLevel)
+		chains := [][]*x509.Certificate{
+			{leaf, sameDNWrongKeyCA},
+			{leaf, caA},
+		}
+		err := checkCRL(crlPath, chains, zap.New(core), thisUpdate.Add(time.Minute))
+		require.ErrorContains(t, err, "revoked")
+		require.Empty(t, logs.All())
+	})
+
+	t.Run("multi-chain with only wrong-key same-DN issuers logs one warning", func(t *testing.T) {
+		wrongCRLPath := filepath.Join(t.TempDir(), "wrong.crl")
+		require.NoError(t, os.WriteFile(wrongCRLPath, createTestCRL(t, sameDNWrongKeyCA, sameDNWrongKey, thisUpdate, nextUpdate, leaf.SerialNumber), 0o600))
+		core, logs := observer.New(zap.WarnLevel)
+		chains := [][]*x509.Certificate{
+			{leaf, caA},
+			{leaf, caA},
+		}
+		err := checkCRL(wrongCRLPath, chains, zap.New(core), thisUpdate.Add(time.Minute))
+		require.NoError(t, err)
+		warns := logs.FilterLevelExact(zap.WarnLevel).All()
+		require.Len(t, warns, 1)
+		require.Contains(t, warns[0].Message, "invalid signature")
+	})
 }
