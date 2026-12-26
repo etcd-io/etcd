@@ -208,6 +208,15 @@ func (s *EtcdServer) rangeStream(ctx context.Context, r *pb.RangeRequest, rs pb.
 		return rs.Send(&pb.RangeStreamResponse{RangeResponse: out})
 	}
 
+	// A non-key sort target with sort order NONE is accepted, but the result
+	// is sorted by that target rather than by key. Resuming after the last key
+	// of a sorted chunk would then skip or repeat keys, and sorting is only
+	// meaningful over the whole range, so read it once as Range does and split
+	// the sorted result into chunks.
+	if r.SortOrder == pb.RangeRequest_NONE && r.SortTarget != pb.RangeRequest_KEY {
+		return s.rangeStreamSorted(ctx, r, rs)
+	}
+
 	totalLimit := r.Limit
 	if totalLimit == 0 {
 		totalLimit = math.MaxInt64
@@ -274,6 +283,48 @@ func (s *EtcdServer) rangeStream(ctx context.Context, r *pb.RangeRequest, rs pb.
 }
 
 const initialStreamChunkLimit = 10
+
+// rangeStreamSorted serves a RangeStream request whose result is sorted by a
+// non-key target. It reads the range with a single Range call, so the merged
+// stream matches the Range response, and sends the result in chunks bounded by
+// the chunk limit and MaxRequestBytes.
+func (s *EtcdServer) rangeStreamSorted(ctx context.Context, r *pb.RangeRequest, rs pb.KV_RangeStreamServer) error {
+	// Match the unary Range path, which asks for the total count so that
+	// Count stays accurate when Limit truncates the result.
+	resp, _, err := txn.Range(ctx, s.Logger(), s.KV(), r, true)
+	if err != nil {
+		return err
+	}
+	if len(resp.Kvs) == 0 {
+		return rs.Send(&pb.RangeStreamResponse{RangeResponse: resp})
+	}
+
+	target := int(s.Cfg.MaxRequestBytes)
+	chunkLimit := initialStreamChunkLimit
+	for start := 0; start < len(resp.Kvs); {
+		end, size := start, 0
+		for end < len(resp.Kvs) && end-start < chunkLimit {
+			kvSize := proto.Size(resp.Kvs[end])
+			if end > start && size+kvSize > target {
+				break
+			}
+			size += kvSize
+			end++
+		}
+		out := &pb.RangeResponse{Kvs: resp.Kvs[start:end]}
+		if end == len(resp.Kvs) {
+			out.Header = resp.Header
+			out.More = resp.More
+			out.Count = resp.Count
+		}
+		if err := rs.Send(&pb.RangeStreamResponse{RangeResponse: out}); err != nil {
+			return err
+		}
+		start = end
+		chunkLimit = int(adjustChunkLimit(int64(chunkLimit), size, target))
+	}
+	return nil
+}
 
 // adjustChunkLimit picks the next chunk's Limit so each chunk lands near
 // the target size: too small wastes round-trips, too large produces
