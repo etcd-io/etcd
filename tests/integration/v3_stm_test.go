@@ -305,3 +305,38 @@ func TestSTMSerializableSnapshotPut(t *testing.T) {
 		t.Fatalf("bad version. got %+v, expected version 2", resp)
 	}
 }
+
+// TestSTMRevAfterPutKeepsSnapshot checks that calling Rev on a key written in
+// the same attempt does not unpin the attempt's snapshot revision. Reads made
+// after Rev must still observe the revision of the first server read.
+func TestSTMRevAfterPutKeepsSnapshot(t *testing.T) {
+	integration.BeforeTest(t)
+
+	clus := integration.NewCluster(t, &integration.ClusterConfig{Size: 1})
+	defer clus.Terminate(t)
+
+	cli := clus.Client(0)
+	putBoth := func(v string) {
+		_, err := cli.Txn(t.Context()).
+			Then(v3.OpPut("a", v), v3.OpPut("b", v)).
+			Commit()
+		require.NoError(t, err)
+	}
+	putBoth("1")
+
+	attempts := 0
+	_, err := concurrency.NewSTM(cli, func(stm concurrency.STM) error {
+		attempts++
+		stm.Put("k", "v")
+		stm.Rev("k")
+		a := stm.Get("a")
+		if attempts == 1 {
+			putBoth("2")
+		}
+		if b := stm.Get("b"); a != b {
+			return fmt.Errorf("attempt %d read a=%q and b=%q", attempts, a, b)
+		}
+		return nil
+	}, concurrency.WithIsolation(concurrency.SerializableSnapshot))
+	require.NoError(t, err)
+}
