@@ -101,6 +101,17 @@ func (e *Election) Campaign(ctx context.Context, val string) error {
 		}
 		return err
 	}
+
+	// make sure the session is not expired, and our candidate key still exists.
+	gresp, gerr := client.Get(ctx, e.leaderKey)
+	if gerr != nil {
+		e.Resign(client.Ctx())
+		return gerr
+	}
+	if len(gresp.Kvs) == 0 {
+		e.leaderSession = nil
+		return ErrSessionExpired
+	}
 	e.hdr = resp.Header
 
 	return nil
