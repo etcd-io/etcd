@@ -52,6 +52,7 @@ func NewMutex(s *Session, pfx string) *Mutex {
 func (m *Mutex) TryLock(ctx context.Context) error {
 	resp, err := m.tryAcquire(ctx)
 	if err != nil {
+		m.cleanup()
 		return err
 	}
 	// if no key on prefix / the minimum rev is key, already hold the lock
@@ -63,6 +64,10 @@ func (m *Mutex) TryLock(ctx context.Context) error {
 	client := m.s.Client()
 	// Cannot lock, so delete the key
 	if _, err := client.Delete(ctx, m.myKey); err != nil {
+		// The delete may have failed because ctx expired after the
+		// transaction created the key; try again with the client context
+		// so this session's key is not left behind.
+		m.cleanup()
 		return err
 	}
 	m.myKey = "\x00"
@@ -75,6 +80,11 @@ func (m *Mutex) TryLock(ctx context.Context) error {
 func (m *Mutex) Lock(ctx context.Context) error {
 	resp, err := m.tryAcquire(ctx)
 	if err != nil {
+		// tryAcquire may have created the lock key even when the
+		// transaction returned an error (for example, the response was lost
+		// or arrived after ctx expired). Release the key so the lock is not
+		// left taken until the session expires.
+		m.cleanup()
 		return err
 	}
 	// if no key on prefix / the minimum rev is key, already hold the lock
@@ -106,6 +116,22 @@ func (m *Mutex) Lock(ctx context.Context) error {
 	m.hdr = gresp.Header
 
 	return nil
+}
+
+// cleanup deletes the lock key this mutex may have created when the outcome
+// of tryAcquire is unknown. The key name includes this session's lease ID, so
+// it cannot belong to another session. The client context is used because the
+// context passed to Lock may already be done.
+func (m *Mutex) cleanup() {
+	if m.myKey == "" || m.myKey == "\x00" {
+		return
+	}
+	client := m.s.Client()
+	if _, err := client.Delete(client.Ctx(), m.myKey); err != nil {
+		return
+	}
+	m.myKey = "\x00"
+	m.myRev = -1
 }
 
 func (m *Mutex) tryAcquire(ctx context.Context) (*v3.TxnResponse, error) {

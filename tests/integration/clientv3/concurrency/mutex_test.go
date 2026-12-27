@@ -15,10 +15,15 @@
 package concurrency_test
 
 import (
+	"context"
 	"errors"
+	"net"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/concurrency"
@@ -86,5 +91,96 @@ func TestMutexUnlock(t *testing.T) {
 	}
 	if !errors.Is(err, concurrency.ErrLockReleased) {
 		t.Fatal(err)
+	}
+}
+
+type delayedReadConn struct {
+	net.Conn
+	delay *atomic.Int64
+}
+
+func (c delayedReadConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if d := c.delay.Load(); d > 0 {
+		time.Sleep(time.Duration(d))
+	}
+	return n, err
+}
+
+func TestMutexTimeoutCleansUpLockKey(t *testing.T) {
+	integration.BeforeTest(t, integration.WithoutGoLeakDetection())
+	tests := []struct {
+		name    string
+		acquire func(context.Context, *concurrency.Mutex) error
+	}{
+		{
+			name: "Lock",
+			acquire: func(ctx context.Context, m *concurrency.Mutex) error {
+				return m.Lock(ctx)
+			},
+		},
+		{
+			name: "TryLock",
+			acquire: func(ctx context.Context, m *concurrency.Mutex) error {
+				return m.TryLock(ctx)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clus := integration.NewCluster(t, &integration.ClusterConfig{Size: 1, UseTCP: true})
+			defer clus.Terminate(t)
+			endpoints := clus.Client(0).Endpoints()
+
+			var delay atomic.Int64
+			slowClient, err := integration.NewClient(t, clientv3.Config{
+				Endpoints: endpoints,
+				DialOptions: []grpc.DialOption{
+					grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+						conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+						if err != nil {
+							return nil, err
+						}
+						return delayedReadConn{Conn: conn, delay: &delay}, nil
+					}),
+				},
+			})
+			require.NoError(t, err)
+			defer slowClient.Close()
+
+			slowSession, err := concurrency.NewSession(slowClient, concurrency.WithTTL(30))
+			require.NoError(t, err)
+			defer slowSession.Close()
+
+			fastClient, err := integration.NewClient(t, clientv3.Config{Endpoints: endpoints})
+			require.NoError(t, err)
+			defer fastClient.Close()
+
+			fastSession, err := concurrency.NewSession(fastClient, concurrency.WithTTL(30))
+			require.NoError(t, err)
+			defer fastSession.Close()
+
+			prefix := "/timeout-lock-" + tt.name
+			slowMutex := concurrency.NewMutex(slowSession, prefix)
+
+			// Delay responses from etcd so the transaction is carried out but the
+			// response arrives after the context deadline.
+			delay.Store(int64(time.Second))
+			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+			err = tt.acquire(ctx, slowMutex)
+			cancel()
+			delay.Store(0)
+			require.Error(t, err)
+			require.ErrorIs(t, slowMutex.Unlock(t.Context()), concurrency.ErrLockReleased)
+
+			// The stale lock key must be gone, so another session can take the lock
+			// without waiting for slowSession's TTL.
+			ctx, cancel = context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			fastMutex := concurrency.NewMutex(fastSession, prefix)
+			require.NoError(t, fastMutex.Lock(ctx))
+			require.NoError(t, fastMutex.Unlock(t.Context()))
+		})
 	}
 }
