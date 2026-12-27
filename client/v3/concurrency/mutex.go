@@ -42,10 +42,11 @@ type Mutex struct {
 	myRev int64
 	hdr   *pb.ResponseHeader
 
-	// token is the value this mutex attempt wrote to myKey when it created the
-	// key. Every Mutex on the same session and prefix shares the key name, so
-	// the value tells attempts apart: a key is only deleted while its value
-	// still matches the token of the attempt that created it.
+	// token is the value this mutex wrote to myKey when it created the key.
+	// Every Mutex on the same session and prefix shares the key name, so the
+	// value tells mutexes apart: a key is only deleted while its value still
+	// matches the token that wrote it. The token is kept across retries while
+	// its key has not been deleted, so a failed cleanup can be retried.
 	token string
 }
 
@@ -155,6 +156,8 @@ func (m *Mutex) cleanup() {
 	}
 	client := m.s.Client()
 	if _, err := m.deleteOwnKey(client.Ctx()); err != nil {
+		// Keep the token and key so a later cleanup or TryLock retry can
+		// delete the key while it is still this mutex's.
 		return
 	}
 	m.myKey = "\x00"
@@ -166,8 +169,14 @@ func (m *Mutex) tryAcquire(ctx context.Context) (*v3.TxnResponse, error) {
 	s := m.s
 	client := m.s.Client()
 
-	m.myKey = fmt.Sprintf("%s%x", m.pfx, s.Lease())
-	m.token = rand.Text()
+	key := fmt.Sprintf("%s%x", m.pfx, s.Lease())
+	if m.myKey != key || m.token == "" {
+		m.myKey = key
+		// The value is unique to this mutex and kept until the key it guards
+		// is deleted, so a cleanup that failed can retry the guarded delete
+		// on a later attempt without the token changing under it.
+		m.token = rand.Text()
+	}
 	cmp := v3.Compare(v3.CreateRevision(m.myKey), "=", 0)
 	// put self in lock waiters via myKey; oldest waiter holds lock.
 	// The value is unique to this attempt so cleanup can tell this attempt's
