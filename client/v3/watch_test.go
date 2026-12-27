@@ -21,7 +21,10 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
@@ -203,4 +206,228 @@ func TestServeSubstreamLogsSlowConsumer(t *testing.T) {
 		t.Fatal("timed out waiting for serveSubstream shutdown")
 	}
 	w.wg.Wait()
+}
+
+type fakeWatchStream struct {
+	grpc.ClientStream
+
+	ctx     context.Context
+	sent    chan *pb.WatchRequest
+	recv    chan *pb.WatchResponse
+	recvErr chan error
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func newFakeWatchStream(ctx context.Context) *fakeWatchStream {
+	return &fakeWatchStream{
+		ctx:     ctx,
+		sent:    make(chan *pb.WatchRequest, 16),
+		recv:    make(chan *pb.WatchResponse, 16),
+		recvErr: make(chan error, 1),
+		closed:  make(chan struct{}),
+	}
+}
+
+func (s *fakeWatchStream) Send(req *pb.WatchRequest) error {
+	select {
+	case s.sent <- req:
+		return nil
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	case <-s.closed:
+		return context.Canceled
+	}
+}
+
+func (s *fakeWatchStream) Recv() (*pb.WatchResponse, error) {
+	select {
+	case resp := <-s.recv:
+		return resp, nil
+	case err := <-s.recvErr:
+		return nil, err
+	case <-s.ctx.Done():
+		return nil, s.ctx.Err()
+	case <-s.closed:
+		return nil, context.Canceled
+	}
+}
+
+func (s *fakeWatchStream) fail(err error) {
+	s.once.Do(func() {
+		s.recvErr <- err
+	})
+}
+
+type fakeWatchClient struct {
+	streams chan *fakeWatchStream
+}
+
+func newFakeWatchClient() *fakeWatchClient {
+	return &fakeWatchClient{streams: make(chan *fakeWatchStream, 8)}
+}
+
+func (c *fakeWatchClient) Watch(ctx context.Context, opts ...grpc.CallOption) (pb.Watch_WatchClient, error) {
+	s := newFakeWatchStream(ctx)
+	select {
+	case c.streams <- s:
+		return s, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func nextFakeStream(t *testing.T, c *fakeWatchClient) *fakeWatchStream {
+	t.Helper()
+	select {
+	case s := <-c.streams:
+		return s
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for watch stream")
+		return nil
+	}
+}
+
+func nextWatchRequest(t *testing.T, s *fakeWatchStream) *pb.WatchRequest {
+	t.Helper()
+	select {
+	case req := <-s.sent:
+		return req
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for watch request")
+		return nil
+	}
+}
+
+func startWatching(t *testing.T, fc *fakeWatchClient, ctx context.Context, opts ...OpOption) (*waitingWatch, *fakeWatchStream) {
+	t.Helper()
+	w := NewWatchFromWatchClient(fc, nil)
+	t.Cleanup(func() { _ = w.Close() })
+	waiting := &waitingWatch{done: make(chan WatchChan, 1)}
+	go func() { waiting.done <- w.Watch(ctx, "key", opts...) }()
+	s := nextFakeStream(t, fc)
+	if got := nextWatchRequest(t, s).GetCreateRequest().GetStartRevision(); got != 0 {
+		t.Fatalf("initial watch StartRevision = %d, want 0", got)
+	}
+	return waiting, s
+}
+
+type waitingWatch struct {
+	done chan WatchChan
+}
+
+func (w *waitingWatch) channel(t *testing.T) WatchChan {
+	t.Helper()
+	select {
+	case ch := <-w.done:
+		return ch
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for watch channel")
+		return nil
+	}
+}
+
+func TestWatchReconnectDoesNotReplayEventBeforeCreate(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	fc := newFakeWatchClient()
+	watch, s1 := startWatching(t, fc, ctx, WithCreatedNotify())
+	s1.recv <- &pb.WatchResponse{
+		Header:  &pb.ResponseHeader{Revision: 2, MemberId: 1, ClusterId: 1, RaftTerm: 1},
+		Created: true,
+		WatchId: 1,
+	}
+
+	wch := watch.channel(t)
+	select {
+	case created := <-wch:
+		if !created.Created || created.Header.GetRevision() != 2 {
+			t.Fatalf("created response = %+v, want Created with revision 2", created)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for created notification")
+	}
+
+	// Let serveSubstream record the revision to resume from.
+	time.Sleep(100 * time.Millisecond)
+	s1.fail(status.Error(codes.Unavailable, "connection lost"))
+
+	s2 := nextFakeStream(t, fc)
+	got := nextWatchRequest(t, s2).GetCreateRequest().GetStartRevision()
+	if got != 3 {
+		t.Fatalf("resumed watch StartRevision = %d, want 3 (created revision + 1)", got)
+	}
+}
+
+func TestWatchReconnectAfterEventResumesAtNextRevision(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	fc := newFakeWatchClient()
+	watch, s1 := startWatching(t, fc, ctx)
+	s1.recv <- &pb.WatchResponse{
+		Header:  &pb.ResponseHeader{Revision: 2},
+		Created: true,
+		WatchId: 1,
+	}
+	wch := watch.channel(t)
+	s1.recv <- &pb.WatchResponse{
+		Header:  &pb.ResponseHeader{Revision: 4},
+		WatchId: 1,
+		Events: []*mvccpb.Event{{
+			Type: mvccpb.PUT,
+			Kv:   &mvccpb.KeyValue{Key: []byte("key"), ModRevision: 4},
+		}},
+	}
+
+	select {
+	case resp := <-wch:
+		if len(resp.Events) != 1 {
+			t.Fatalf("got %d events, want 1", len(resp.Events))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for event")
+	}
+
+	s1.fail(status.Error(codes.Unavailable, "connection lost"))
+	s2 := nextFakeStream(t, fc)
+	got := nextWatchRequest(t, s2).GetCreateRequest().GetStartRevision()
+	if got != 5 {
+		t.Fatalf("resumed watch StartRevision = %d, want 5 (last event revision + 1)", got)
+	}
+}
+
+func TestWatchReconnectAfterProgressResumesAtNextRevision(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	fc := newFakeWatchClient()
+	watch, s1 := startWatching(t, fc, ctx)
+	s1.recv <- &pb.WatchResponse{
+		Header:  &pb.ResponseHeader{Revision: 2},
+		Created: true,
+		WatchId: 1,
+	}
+	wch := watch.channel(t)
+	s1.recv <- &pb.WatchResponse{
+		Header:  &pb.ResponseHeader{Revision: 7},
+		WatchId: 1,
+	}
+
+	select {
+	case resp := <-wch:
+		if resp.Header.GetRevision() != 7 {
+			t.Fatalf("progress response revision = %d, want 7", resp.Header.GetRevision())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for progress notification")
+	}
+
+	s1.fail(status.Error(codes.Unavailable, "connection lost"))
+	s2 := nextFakeStream(t, fc)
+	got := nextWatchRequest(t, s2).GetCreateRequest().GetStartRevision()
+	if got != 8 {
+		t.Fatalf("resumed watch StartRevision = %d, want 8 (progress revision + 1)", got)
+	}
 }
