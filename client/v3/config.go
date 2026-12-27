@@ -109,6 +109,16 @@ type Config struct {
 	// BackoffJitterFraction is the jitter fraction to randomize backoff wait time.
 	BackoffJitterFraction float64 `json:"backoff-jitter-fraction"`
 
+	// MaxWatcherBufferSize is the maximum number of WatchResponse messages that can be
+	// buffered per watcher stream before applying backpressure.
+	// If 0 (default), the buffer size is unlimited (backward-compatible behavior).
+	// When a watcher's buffer reaches this limit, it pauses reading from the underlying
+	// watch gRPC stream until the subscriber consumes responses or cancels its context.
+	// Note: watchers created with the same outgoing context metadata share a single gRPC
+	// watch stream, so backpressure on one slow watcher may stall other watchers sharing
+	// that stream.
+	MaxWatcherBufferSize int `json:"max-watcher-buffer-size"`
+
 	// TODO: support custom balancer picker
 }
 

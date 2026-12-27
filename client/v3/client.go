@@ -372,6 +372,10 @@ func newClient(cfg *Config) (*Client, error) {
 		return nil, ErrMutuallyExclusiveCfg
 	}
 
+	if cfg.MaxWatcherBufferSize < 0 {
+		return nil, fmt.Errorf("MaxWatcherBufferSize (%d) must be non-negative", cfg.MaxWatcherBufferSize)
+	}
+
 	// use a temporary skeleton client to bootstrap first connection
 	baseCtx := context.TODO()
 	if cfg.Context != nil {
