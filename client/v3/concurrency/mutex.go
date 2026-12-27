@@ -48,6 +48,12 @@ type Mutex struct {
 	// matches the token that wrote it. The token is kept across retries while
 	// its key has not been deleted, so a failed cleanup can be retried.
 	token string
+
+	// held is true while this mutex owns the lock: Lock or TryLock acquired
+	// the key and Unlock has not released it since. The key is then the lock
+	// itself, so cleanup must leave it alone when a repeated Lock or TryLock
+	// fails.
+	held bool
 }
 
 func NewMutex(s *Session, pfx string) *Mutex {
@@ -67,6 +73,7 @@ func (m *Mutex) TryLock(ctx context.Context) error {
 	ownerKey := resp.Responses[1].GetResponseRange().Kvs
 	if len(ownerKey) == 0 || ownerKey[0].CreateRevision == m.myRev {
 		m.hdr = resp.Header
+		m.held = true
 		return nil
 	}
 	// Cannot lock, so delete the key
@@ -80,6 +87,7 @@ func (m *Mutex) TryLock(ctx context.Context) error {
 	m.myKey = "\x00"
 	m.myRev = -1
 	m.token = ""
+	m.held = false
 	return ErrLocked
 }
 
@@ -99,6 +107,7 @@ func (m *Mutex) Lock(ctx context.Context) error {
 	ownerKey := resp.Responses[1].GetResponseRange().Kvs
 	if len(ownerKey) == 0 || ownerKey[0].CreateRevision == m.myRev {
 		m.hdr = resp.Header
+		m.held = true
 		return nil
 	}
 	client := m.s.Client()
@@ -119,9 +128,11 @@ func (m *Mutex) Lock(ctx context.Context) error {
 	}
 
 	if len(gresp.Kvs) == 0 { // is the session key lost?
+		m.held = false
 		return ErrSessionExpired
 	}
 	m.hdr = gresp.Header
+	m.held = true
 
 	return nil
 }
@@ -145,13 +156,15 @@ func (m *Mutex) deleteOwnKey(ctx context.Context) (bool, error) {
 }
 
 // cleanup deletes the lock key this mutex may have created when the outcome
-// of tryAcquire is unknown. The key name includes this session's lease ID and
-// is shared by every Mutex on the same session and prefix, so the key is only
-// deleted while its value is still the token this attempt wrote; a key that
-// belongs to another holder is left alone. The client context is used because
-// the context passed to Lock may already be done.
+// of tryAcquire is unknown. It does nothing while this mutex holds the lock:
+// the key is then the lock itself, not a key left behind by a failed attempt.
+// The key name includes this session's lease ID and is shared by every Mutex
+// on the same session and prefix, so the key is only deleted while its value
+// is still the token this attempt wrote; a key that belongs to another holder
+// is left alone. The client context is used because the context passed to Lock
+// may already be done.
 func (m *Mutex) cleanup() {
-	if m.myKey == "" || m.myKey == "\x00" || m.token == "" {
+	if m.held || m.myKey == "" || m.myKey == "\x00" || m.token == "" {
 		return
 	}
 	client := m.s.Client()
@@ -213,6 +226,7 @@ func (m *Mutex) Unlock(ctx context.Context) error {
 	m.myKey = "\x00"
 	m.myRev = -1
 	m.token = ""
+	m.held = false
 	return nil
 }
 
