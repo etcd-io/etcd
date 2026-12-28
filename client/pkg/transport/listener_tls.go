@@ -18,18 +18,33 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"strings"
 	"sync"
 	"time"
+
+	"go.uber.org/zap"
 )
 
 const (
 	// tlsHandshakeTimeout bounds how long a single TLS handshake may block.
 	tlsHandshakeTimeout = 10 * time.Second
+
+	// minAcceptRetryDelay and maxAcceptRetryDelay bound the backoff between
+	// retries after a failed Accept. They match net/http.Server.Serve.
+	minAcceptRetryDelay = 5 * time.Millisecond
+	maxAcceptRetryDelay = 1 * time.Second
 )
+
+func nextAcceptRetryDelay(prev time.Duration) time.Duration {
+	if prev == 0 {
+		return minAcceptRetryDelay
+	}
+	return min(2*prev, maxAcceptRetryDelay)
+}
 
 // tlsListener overrides a TLS listener so it will reject client
 // certificates with insufficient SAN credentials or CRL revoked
@@ -41,6 +56,7 @@ type tlsListener struct {
 	err              error
 	handshakeFailure func(*tls.Conn, error)
 	check            tlsCheckFunc
+	lg               *zap.Logger
 }
 
 type tlsCheckFunc func(context.Context, *tls.Conn) error
@@ -86,6 +102,7 @@ func newTLSListener(l net.Listener, tlsinfo *TLSInfo, check tlsCheckFunc) (net.L
 		donec:            make(chan struct{}),
 		handshakeFailure: hf,
 		check:            check,
+		lg:               tlsinfo.Logger,
 	}
 	go tlsl.acceptLoop()
 	return tlsl, nil
@@ -128,12 +145,32 @@ func (l *tlsListener) acceptLoop() {
 		close(l.donec)
 	}()
 
+	var retryDelay time.Duration
 	for {
 		conn, err := l.Listener.Accept()
 		if err != nil {
-			l.err = err
-			return
+			if errors.Is(err, net.ErrClosed) {
+				l.err = err
+				return
+			}
+			// Any other error, for example EMFILE when the process runs out
+			// of file descriptors, is not fatal: the listener is still open.
+			// Returning here would make every later Accept call fail, so the
+			// port would stop accepting connections for good while the
+			// process keeps running. Back off and retry instead, as
+			// net/http.Server.Serve does.
+			retryDelay = nextAcceptRetryDelay(retryDelay)
+			if l.lg != nil {
+				l.lg.Warn("failed to accept connection; retrying",
+					zap.String("address", l.Addr().String()),
+					zap.Duration("retry-delay", retryDelay),
+					zap.Error(err),
+				)
+			}
+			time.Sleep(retryDelay)
+			continue
 		}
+		retryDelay = 0
 
 		pendingMu.Lock()
 		pending[conn] = struct{}{}
