@@ -164,6 +164,36 @@ func TestLeasingPutInvalidateExisting(t *testing.T) {
 	require.Emptyf(t, cmp.Diff((*pb.RangeResponse)(lkvResp), (*pb.RangeResponse)(cResp), protocmp.Transform()), "-want, +got")
 }
 
+// TestLeasingModifyUncached checks Put and Delete apply once for keys not in the leasing cache.
+func TestLeasingModifyUncached(t *testing.T) {
+	integration.BeforeTest(t)
+	clus := integration.NewCluster(t, &integration.ClusterConfig{Size: 1})
+	defer clus.Terminate(t)
+
+	lkv, closeLKV, err := leasing.NewKV(clus.Client(0), "pfx/")
+	require.NoError(t, err)
+	defer closeLKV()
+
+	_, err = lkv.Put(t.Context(), "k", "v1")
+	require.NoError(t, err)
+
+	putResp, err := lkv.Put(t.Context(), "k", "v2", clientv3.WithPrevKV())
+	require.NoError(t, err)
+	require.NotNil(t, putResp.PrevKv)
+	require.Equal(t, "v1", string(putResp.PrevKv.Value))
+
+	getResp, err := clus.Client(0).Get(t.Context(), "k")
+	require.NoError(t, err)
+	require.Len(t, getResp.Kvs, 1)
+	require.Equal(t, int64(2), getResp.Kvs[0].Version)
+
+	delResp, err := lkv.Delete(t.Context(), "k", clientv3.WithPrevKV())
+	require.NoError(t, err)
+	require.Equal(t, int64(1), delResp.Deleted)
+	require.Len(t, delResp.PrevKvs, 1)
+	require.Equal(t, "v2", string(delResp.PrevKvs[0].Value))
+}
+
 // TestLeasingGetNoLeaseTTL checks a key with a TTL is not leased.
 func TestLeasingGetNoLeaseTTL(t *testing.T) {
 	integration.BeforeTest(t)
