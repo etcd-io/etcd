@@ -17,6 +17,7 @@ package v3rpc
 
 import (
 	"context"
+	"errors"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -65,6 +66,15 @@ func (s *kvServer) RangeStream(r *pb.RangeRequest, rs pb.KV_RangeStreamServer) e
 	}
 	err := s.kv.RangeStream(r, &headerFillingRangeStream{KV_RangeStreamServer: rs, hdr: &s.hdr})
 	if err != nil {
+		// A canceled require-leader stream fails with ErrGRPCNoLeader, which is
+		// already a gRPC status. togRPCError would turn it into codes.Unknown.
+		// The MVCC read path can wrap it, and a wrapper would change its message.
+		if errors.Is(err, rpctypes.ErrGRPCNoLeader) {
+			return rpctypes.ErrGRPCNoLeader
+		}
+		if _, ok := status.FromError(err); ok {
+			return err
+		}
 		return togRPCError(err)
 	}
 	return nil

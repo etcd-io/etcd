@@ -15,10 +15,14 @@
 package v3rpc
 
 import (
+	"fmt"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	"go.etcd.io/etcd/server/v3/etcdserver"
 )
 
 func TestCheckRangeRequest(t *testing.T) {
@@ -65,4 +69,24 @@ func getError(err error) string {
 	}
 
 	return err.Error()
+}
+
+type failingRangeStreamKV struct {
+	etcdserver.RaftKV
+	err error
+}
+
+func (kv failingRangeStreamKV) RangeStream(*pb.RangeRequest, pb.KV_RangeStreamServer) error {
+	return kv.err
+}
+
+func TestRangeStreamKeepsGRPCStatus(t *testing.T) {
+	for _, kvErr := range []error{
+		rpctypes.ErrGRPCNoLeader,
+		fmt.Errorf("rangeKeys: context cancelled: %w", rpctypes.ErrGRPCNoLeader),
+	} {
+		s := &kvServer{kv: failingRangeStreamKV{err: kvErr}}
+		err := s.RangeStream(&pb.RangeRequest{Key: []byte("foo")}, nil)
+		require.Equal(t, rpctypes.ErrGRPCNoLeader, err)
+	}
 }
