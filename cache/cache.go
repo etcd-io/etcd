@@ -75,6 +75,18 @@ func newCache(client *clientv3.Client, prefix string, cfg Config, clock Clock) (
 	if cfg.BTreeDegree < 2 {
 		return nil, fmt.Errorf("invalid BTreeDegree %d (must be >= 2)", cfg.BTreeDegree)
 	}
+	if cfg.PerWatcherBufferSize < 0 {
+		return nil, fmt.Errorf("invalid PerWatcherBufferSize %d (must be >= 0)", cfg.PerWatcherBufferSize)
+	}
+	if cfg.ResyncInterval <= 0 {
+		return nil, fmt.Errorf("invalid ResyncInterval %v (must be > 0)", cfg.ResyncInterval)
+	}
+	if cfg.ProgressNotifyInterval <= 0 {
+		return nil, fmt.Errorf("invalid ProgressNotifyInterval %v (must be > 0)", cfg.ProgressNotifyInterval)
+	}
+	if cfg.ProgressRequestInterval <= 0 {
+		return nil, fmt.Errorf("invalid ProgressRequestInterval %v (must be > 0)", cfg.ProgressRequestInterval)
+	}
 
 	internalCtx, cancel := context.WithCancel(context.Background())
 
