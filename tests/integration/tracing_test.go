@@ -93,6 +93,14 @@ func TestTracing(t *testing.T) {
 						Key:   "keys_only",
 						Value: &commonv1.AnyValue{Value: &commonv1.AnyValue_BoolValue{BoolValue: false}},
 					},
+					{
+						Key:   "response_count",
+						Value: &commonv1.AnyValue{Value: &commonv1.AnyValue_IntValue{IntValue: 0}},
+					},
+					{
+						Key:   "response_revision",
+						Value: &commonv1.AnyValue{Value: &commonv1.AnyValue_IntValue{IntValue: 1}},
+					},
 				},
 			},
 		},
@@ -106,7 +114,7 @@ func TestTracing(t *testing.T) {
 				return err
 			},
 			wantSpan: &v1.Span{
-				Name: "txn",
+				Name: "transaction",
 				Attributes: []*commonv1.KeyValue{
 					{
 						Key:   "compare_first_key",
