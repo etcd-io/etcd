@@ -80,7 +80,7 @@ func putCommandFunc(cmd *cobra.Command, args []string) {
 }
 
 func getPutOp(args []string) (string, string, []clientv3.OpOption) {
-	if len(args) == 0 {
+	if len(args) == 0 || len(args) > 2 {
 		cobrautl.ExitWithError(cobrautl.ExitBadArgs, fmt.Errorf("put command needs 1 argument and input from stdin or 2 arguments"))
 	}
 
