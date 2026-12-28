@@ -856,7 +856,11 @@ func (w *watchGRPCStream) serveSubstream(ws *watcherStream, resumec chan struct{
 					// if wch is disconnected before the Put is issued, then reconnects
 					// after it is committed, it'll miss the Put.
 					if ws.initReq.rev == 0 {
-						nextRev = wr.Header.Revision
+						// Events after the watch is created have revisions greater than
+						// the header revision. StartRevision is inclusive, so resume at
+						// the next revision to avoid replaying an event from before the
+						// watch after a reconnect.
+						nextRev = wr.Header.Revision + 1
 					}
 				}
 			} else {
