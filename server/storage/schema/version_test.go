@@ -15,6 +15,7 @@
 package schema
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -126,6 +127,54 @@ func TestVersionSnapshot(t *testing.T) {
 			}
 
 			assert.Equal(t, tc.expectVersion, ver.String())
+		})
+	}
+}
+
+func TestReadStorageVersionFromSnapshotMissingMetaBucket(t *testing.T) {
+	tcs := []struct {
+		name  string
+		setup func(tx *bbolt.Tx) error
+	}{
+		{
+			name: "no buckets",
+		},
+		{
+			name: "only key bucket",
+			setup: func(tx *bbolt.Tx) error {
+				_, err := tx.CreateBucket(Key.Name())
+				return err
+			},
+		},
+		{
+			name: "empty meta bucket",
+			setup: func(tx *bbolt.Tx) error {
+				_, err := tx.CreateBucket(Meta.Name())
+				return err
+			},
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "db")
+			db, err := bbolt.Open(dbPath, 0o600, nil)
+			require.NoError(t, err)
+			if tc.setup != nil {
+				require.NoError(t, db.Update(tc.setup))
+			}
+			require.NoError(t, db.Close())
+
+			roDB, err := bbolt.Open(dbPath, 0o400, &bbolt.Options{ReadOnly: true})
+			require.NoError(t, err)
+			defer roDB.Close()
+
+			var ver *semver.Version
+			require.NoError(t, roDB.View(func(tx *bbolt.Tx) error {
+				ver = ReadStorageVersionFromSnapshot(tx)
+				return nil
+			}))
+			assert.Nil(t, ver)
 		})
 	}
 }
