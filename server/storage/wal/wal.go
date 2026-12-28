@@ -438,6 +438,12 @@ func openWALFiles(lg *zap.Logger, dirpath string, names []string, nameIndex int,
 			ls = append(ls, l)
 			rcs = append(rcs, l)
 			f = l.File
+			// Write out what an earlier process left unsynced, so that everything
+			// read below is durable before this member vouches for it.
+			if err := fileutil.Fsync(f); err != nil {
+				closeAll(lg, rcs...)
+				return nil, nil, nil, fmt.Errorf("[openWALFiles] fsync failed (%q): %w", p, err)
+			}
 		} else {
 			rf, err := os.OpenFile(p, os.O_RDONLY, fileutil.PrivateFileMode)
 			if err != nil {
@@ -447,6 +453,12 @@ func openWALFiles(lg *zap.Logger, dirpath string, names []string, nameIndex int,
 			ls = append(ls, nil)
 			rcs = append(rcs, rf)
 			f = rf
+		}
+		// After a failed write the page cache can hold records that are not on
+		// the disk. Replaying them, and appending after them, would leave a hole
+		// in the WAL that hides every later record once the cache is gone.
+		if err := fileutil.DropPageCache(f); err != nil {
+			lg.Warn("failed to drop the page cache of a WAL file", zap.String("path", p), zap.Error(err))
 		}
 		fileReader := fileutil.NewFileReader(f)
 		rs = append(rs, fileReader)
