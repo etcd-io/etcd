@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	goruntime "runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -1051,6 +1052,19 @@ func (s *EtcdServer) applySnapshot(ep *etcdProgress, toApply *toApply) {
 		}
 	}()
 
+	oldbe := s.be
+	if goruntime.GOOS == "windows" && oldbe != nil {
+		// On Windows, os.Rename in OpenSnapshotBackend cannot replace an
+		// open/mmapped backend db file. Close the old backend before renaming,
+		// matching RecoverSnapshotBackend.
+		lg.Info("closing old backend file before opening snapshot backend")
+		if err := oldbe.Close(); err != nil {
+			lg.Panic("failed to close old backend", zap.Error(err))
+		}
+		lg.Info("closed old backend file")
+		oldbe = nil
+	}
+
 	// gofail: var applyBeforeOpenSnapshot struct{}
 	newbe, err := serverstorage.OpenSnapshotBackend(s.Cfg, s.snapshotter, toApply.snapshot, s.beHooks)
 	if err != nil {
@@ -1086,23 +1100,24 @@ func (s *EtcdServer) applySnapshot(ep *etcdProgress, toApply *toApply) {
 
 	lg.Info("restored mvcc store", zap.Uint64("consistent-index", s.consistIndex.ConsistentIndex()))
 
-	oldbe := s.be
 	s.be = newbe
 	s.bemu.Unlock()
 	bemuUnlocked = true
 
-	// Closing old backend might block until all the txns
-	// on the backend are finished.
-	// We do not want to wait on closing the old backend.
-	go func() {
-		lg.Info("closing old backend file")
-		defer func() {
-			lg.Info("closed old backend file")
+	if oldbe != nil {
+		// Closing old backend might block until all the txns
+		// on the backend are finished.
+		// We do not want to wait on closing the old backend.
+		go func() {
+			lg.Info("closing old backend file")
+			defer func() {
+				lg.Info("closed old backend file")
+			}()
+			if err := oldbe.Close(); err != nil {
+				lg.Panic("failed to close old backend", zap.Error(err))
+			}
 		}()
-		if err := oldbe.Close(); err != nil {
-			lg.Panic("failed to close old backend", zap.Error(err))
-		}
-	}()
+	}
 
 	lg.Info("restoring alarm store")
 
