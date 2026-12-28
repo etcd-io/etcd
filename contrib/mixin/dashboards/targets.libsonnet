@@ -5,8 +5,10 @@ function(variables, config) {
   up:
     prometheusQuery.new(
       '$' + variables.datasource.name,
-      'sum(etcd_server_has_leader{%s, %s="$cluster"})' % [config.etcd_selector, config.clusterLabel]
+      'sum(etcd_server_has_leader{%(etcd_selector)s, %(clusterLabel)s="$cluster"}) or (0 * count(up{%(etcd_selector)s, %(clusterLabel)s="$cluster"}))' % config
     )
+    + prometheusQuery.withInstant(true)
+    + prometheusQuery.withRange(false)
     + prometheusQuery.withLegendFormat(|||
       {{cluster}} - {{namespace}}
     |||),
@@ -98,7 +100,7 @@ function(variables, config) {
   leaderElections:
     prometheusQuery.new(
       '$' + variables.datasource.name,
-      'changes(etcd_server_leader_changes_seen_total{%s, %s="$cluster"}[1d])' % [config.etcd_selector, config.clusterLabel],
+      'increase(etcd_server_leader_changes_seen_total{%s, %s="$cluster"}[1d])' % [config.etcd_selector, config.clusterLabel],
     )
     + prometheusQuery.withLegendFormat('{{instance}} total leader elections per day'),
   peerRtt:
