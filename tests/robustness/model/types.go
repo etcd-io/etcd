@@ -15,8 +15,10 @@
 package model
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"reflect"
 	"slices"
@@ -65,6 +67,52 @@ func (r *EtcdRequest) IsRead() bool {
 	return true
 }
 
+func (r EtcdRequest) compare(other EtcdRequest) int {
+	if c := cmp.Compare(r.Type, other.Type); c != 0 {
+		return c
+	}
+	switch r.Type {
+	case Range:
+		if c := comparePtrNil(r.Range, other.Range); c != 0 || r.Range == nil {
+			return c
+		}
+		if c := cmp.Compare(r.Range.Revision, other.Range.Revision); c != 0 {
+			return c
+		}
+		return r.Range.RangeOptions.compare(other.Range.RangeOptions)
+	case Txn:
+		if c := comparePtrNil(r.Txn, other.Txn); c != 0 || r.Txn == nil {
+			return c
+		}
+		if c := slices.CompareFunc(r.Txn.Conditions, other.Txn.Conditions, EtcdCondition.compare); c != 0 {
+			return c
+		}
+		if c := slices.CompareFunc(r.Txn.OperationsOnSuccess, other.Txn.OperationsOnSuccess, EtcdOperation.compare); c != 0 {
+			return c
+		}
+		return slices.CompareFunc(r.Txn.OperationsOnFailure, other.Txn.OperationsOnFailure, EtcdOperation.compare)
+	case LeaseGrant:
+		if c := comparePtrNil(r.LeaseGrant, other.LeaseGrant); c != 0 || r.LeaseGrant == nil {
+			return c
+		}
+		return cmp.Compare(r.LeaseGrant.LeaseID, other.LeaseGrant.LeaseID)
+	case LeaseRevoke:
+		if c := comparePtrNil(r.LeaseRevoke, other.LeaseRevoke); c != 0 || r.LeaseRevoke == nil {
+			return c
+		}
+		return cmp.Compare(r.LeaseRevoke.LeaseID, other.LeaseRevoke.LeaseID)
+	case Defragment:
+		return comparePtrNil(r.Defragment, other.Defragment)
+	case Compact:
+		if c := comparePtrNil(r.Compact, other.Compact); c != 0 || r.Compact == nil {
+			return c
+		}
+		return cmp.Compare(r.Compact.Revision, other.Compact.Revision)
+	default:
+		panic(fmt.Sprintf("Unknown request type: %v", r.Type))
+	}
+}
+
 type RangeRequest struct {
 	RangeOptions
 	Revision int64
@@ -75,6 +123,25 @@ type RangeOptions struct {
 	End      string
 	Limit    int64
 	KeysOnly bool
+}
+
+func (o RangeOptions) compare(other RangeOptions) int {
+	if c := cmp.Compare(o.Start, other.Start); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(o.End, other.End); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(o.Limit, other.Limit); c != 0 {
+		return c
+	}
+	if o.KeysOnly == other.KeysOnly {
+		return 0
+	}
+	if !o.KeysOnly {
+		return -1
+	}
+	return 1
 }
 
 type PutOptions struct {
@@ -103,11 +170,43 @@ type EtcdCondition struct {
 	ExpectedVersion  int64
 }
 
+func (c EtcdCondition) compare(other EtcdCondition) int {
+	if d := cmp.Compare(c.Key, other.Key); d != 0 {
+		return d
+	}
+	if d := cmp.Compare(c.ExpectedRevision, other.ExpectedRevision); d != 0 {
+		return d
+	}
+	return cmp.Compare(c.ExpectedVersion, other.ExpectedVersion)
+}
+
 type EtcdOperation struct {
 	Type   OperationType
 	Range  RangeOptions
 	Put    PutOptions
 	Delete DeleteOptions
+}
+
+func (op EtcdOperation) compare(other EtcdOperation) int {
+	if c := cmp.Compare(op.Type, other.Type); c != 0 {
+		return c
+	}
+	switch op.Type {
+	case RangeOperation:
+		return op.Range.compare(other.Range)
+	case PutOperation:
+		if c := cmp.Compare(op.Put.Key, other.Put.Key); c != 0 {
+			return c
+		}
+		if c := op.Put.Value.compare(other.Put.Value); c != 0 {
+			return c
+		}
+		return cmp.Compare(op.Put.LeaseID, other.Put.LeaseID)
+	case DeleteOperation:
+		return cmp.Compare(op.Delete.Key, other.Delete.Key)
+	default:
+		panic(fmt.Sprintf("unknown operation type: %v", op.Type))
+	}
 }
 
 type OperationType string
@@ -230,6 +329,23 @@ type ValueRevision struct {
 type ValueOrHash struct {
 	Value string `json:",omitempty"`
 	Hash  uint32 `json:",omitempty"`
+}
+
+func (v ValueOrHash) compare(other ValueOrHash) int {
+	if c := cmp.Compare(v.Value, other.Value); c != 0 {
+		return c
+	}
+	return cmp.Compare(v.Hash, other.Hash)
+}
+
+func comparePtrNil[T any](a, b *T) int {
+	if (a == nil) == (b == nil) {
+		return 0
+	}
+	if a == nil {
+		return -1
+	}
+	return 1
 }
 
 func ToValueOrHash(value string) ValueOrHash {
