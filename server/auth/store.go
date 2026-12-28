@@ -1139,6 +1139,10 @@ func NewTokenProvider(
 		return newTokenProviderSimple(lg, indexWaiter, TokenTTL), nil
 
 	case tokenTypeJWT:
+		// Use the common token TTL unless a JWT-specific TTL is configured.
+		if _, ok := typeSpecificOpts[optTTL]; !ok && TokenTTL > 0 {
+			typeSpecificOpts[optTTL] = TokenTTL.String()
+		}
 		return newTokenProviderJWT(lg, typeSpecificOpts)
 
 	case "":

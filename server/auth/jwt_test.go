@@ -88,6 +88,69 @@ func TestJWTInfo(t *testing.T) {
 	}
 }
 
+func TestJWTTokenTTL(t *testing.T) {
+	testCases := []struct {
+		name     string
+		tokenTTL time.Duration
+		tokenOpt string
+		wantTTL  time.Duration
+	}{
+		{
+			name:     "default ttl",
+			tokenTTL: DefaultTTL,
+			wantTTL:  DefaultTTL,
+		},
+		{
+			name:    "zero ttl uses default",
+			wantTTL: DefaultTTL,
+		},
+		{
+			name:     "shorter auth token ttl",
+			tokenTTL: 2 * time.Minute,
+			wantTTL:  2 * time.Minute,
+		},
+		{
+			name:     "longer auth token ttl",
+			tokenTTL: time.Hour,
+			wantTTL:  time.Hour,
+		},
+		{
+			name:     "explicit jwt ttl takes precedence",
+			tokenTTL: 2 * time.Minute,
+			tokenOpt: ",ttl=1h",
+			wantTTL:  time.Hour,
+		},
+		{
+			name:     "explicit zero jwt ttl takes precedence",
+			tokenTTL: time.Hour,
+			tokenOpt: ",ttl=0s",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tp, err := NewTokenProvider(
+				zap.NewNop(), testJWTOpts()+tc.tokenOpt, dummyIndexWaiter, tc.tokenTTL,
+			)
+			require.NoError(t, err)
+
+			before := time.Now().Add(tc.wantTTL).Truncate(time.Second)
+			token, err := tp.assign(t.Context(), "user", 123)
+			after := time.Now().Add(tc.wantTTL).Truncate(time.Second)
+			require.NoError(t, err)
+
+			claims := jwt.MapClaims{}
+			_, _, err = jwt.NewParser().ParseUnverified(token, claims)
+			require.NoError(t, err)
+
+			exp, err := claims.GetExpirationTime()
+			require.NoError(t, err)
+			require.NotNil(t, exp)
+			require.WithinRange(t, exp.Time, before, after)
+		})
+	}
+}
+
 func testJWTInfo(t *testing.T, opts map[string]string) {
 	lg := zap.NewNop()
 	jwt, err := newTokenProviderJWT(lg, opts)
