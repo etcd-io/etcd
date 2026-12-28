@@ -57,7 +57,28 @@ type ClientConfig struct {
 	AutoTLS        bool
 	RevokeCerts    bool
 	DialTimeout    time.Duration
+	CertDir        string
 }
+
+func (c ClientConfig) certFile(name, fallback string) string {
+	if c.CertDir != "" {
+		return filepath.Join(c.CertDir, name)
+	}
+	return fallback
+}
+
+func (c ClientConfig) CaFile() string   { return c.certFile("ca.crt", CaPath) }
+func (c ClientConfig) CertFile() string { return c.certFile("server.crt", CertPath) }
+func (c ClientConfig) PrivateKeyFile() string {
+	return c.certFile("server.key.insecure", PrivateKeyPath)
+}
+func (c ClientConfig) RevokedCertFile() string {
+	return c.certFile("server-revoked.crt", RevokedCertPath)
+}
+func (c ClientConfig) RevokedPrivateKeyFile() string {
+	return c.certFile("server-revoked.key.insecure", RevokedPrivateKeyPath)
+}
+func (c ClientConfig) CRLFile() string { return c.certFile("revoke.crl", CrlPath) }
 
 // allow alphanumerics, underscores and dashes
 var testNameCleanRegex = regexp.MustCompile(`[^a-zA-Z0-9 \-_]+`)
@@ -269,6 +290,10 @@ func WithClientAutoTLS(isClientAutoTLS bool) EPClusterOption {
 
 func WithClientRevokeCerts(isClientCRL bool) EPClusterOption {
 	return func(c *EtcdProcessClusterConfig) { c.Client.RevokeCerts = isClientCRL }
+}
+
+func WithClientCertDir(dir string) EPClusterOption {
+	return func(c *EtcdProcessClusterConfig) { c.Client.CertDir = dir }
 }
 
 func WithCN(cn bool) EPClusterOption {
@@ -776,9 +801,9 @@ func (cfg *EtcdProcessClusterConfig) TLSArgs() (args []string) {
 			args = append(args, "--auto-tls")
 		} else {
 			tlsClientArgs := []string{
-				"--cert-file", CertPath,
-				"--key-file", PrivateKeyPath,
-				"--trusted-ca-file", CaPath,
+				"--cert-file", cfg.Client.CertFile(),
+				"--key-file", cfg.Client.PrivateKeyFile(),
+				"--trusted-ca-file", cfg.Client.CaFile(),
 			}
 			args = append(args, tlsClientArgs...)
 
@@ -802,7 +827,7 @@ func (cfg *EtcdProcessClusterConfig) TLSArgs() (args []string) {
 	}
 
 	if cfg.Client.RevokeCerts {
-		args = append(args, "--client-crl-file", CrlPath, "--client-cert-auth")
+		args = append(args, "--client-crl-file", cfg.Client.CRLFile(), "--client-cert-auth")
 	}
 
 	if len(cfg.ServerConfig.CipherSuites) > 0 {

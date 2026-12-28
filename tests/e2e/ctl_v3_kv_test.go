@@ -15,9 +15,20 @@
 package e2e
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -36,12 +47,81 @@ func TestCtlV3GetFormat(t *testing.T) { testCtl(t, getFormatTest) }
 
 func TestCtlV3DelTimeout(t *testing.T) { testCtl(t, delTest, withDefaultDialTimeout()) }
 
+func writeTestCRLFixtures(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	now := time.Now()
+
+	writePEM := func(name, blockType string, der []byte) {
+		t.Helper()
+		err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: blockType, Bytes: der}), 0o600)
+		require.NoError(t, err)
+	}
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "e2e-crl-ca"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+	writePEM("ca.crt", "CERTIFICATE", caDER)
+
+	issue := func(certName, keyName, cn string, serial int64) *big.Int {
+		t.Helper()
+		key, gerr := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, gerr)
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: cn},
+			DNSNames:     []string{"localhost"},
+			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+			NotBefore:    now.Add(-time.Hour),
+			NotAfter:     now.Add(24 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		}
+		der, cerr := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
+		require.NoError(t, cerr)
+		keyDER, merr := x509.MarshalECPrivateKey(key)
+		require.NoError(t, merr)
+		writePEM(certName, "CERTIFICATE", der)
+		writePEM(keyName, "EC PRIVATE KEY", keyDER)
+		return tmpl.SerialNumber
+	}
+
+	issue("server.crt", "server.key.insecure", "server", 2)
+	revokedSerial := issue("server-revoked.crt", "server-revoked.key.insecure", "server-revoked", 3)
+
+	crlDER, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
+		RevokedCertificateEntries: []x509.RevocationListEntry{
+			{SerialNumber: revokedSerial, RevocationTime: now.Add(-time.Minute)},
+		},
+		ThisUpdate: now.Add(-time.Minute),
+		NextUpdate: now.Add(time.Hour),
+		Number:     big.NewInt(1),
+	}, caCert, caKey)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "revoke.crl"), crlDER, 0o600))
+
+	return dir
+}
+
 func TestCtlV3GetRevokedCRL(t *testing.T) {
 	cfg := e2e.NewConfig(
 		e2e.WithClusterSize(1),
 		e2e.WithClientConnType(e2e.ClientTLS),
 		e2e.WithClientRevokeCerts(true),
 		e2e.WithClientCertAuthority(true),
+		e2e.WithClientCertDir(writeTestCRLFixtures(t)),
 	)
 	testCtl(t, testGetRevokedCRL, withCfg(*cfg))
 }
@@ -58,6 +138,7 @@ func TestCtlV3GetRevokedCRLGRPCOnly(t *testing.T) {
 		e2e.WithClientRevokeCerts(true),
 		e2e.WithClientCertAuthority(true),
 		e2e.WithClientHTTPSeparate(true),
+		e2e.WithClientCertDir(writeTestCRLFixtures(t)),
 	)
 	testCtl(t, testGetRevokedCRL, withCfg(*cfg))
 }

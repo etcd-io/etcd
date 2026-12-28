@@ -203,6 +203,12 @@ func (cfg *Config) setupLogging() error {
 
 		cfg.ClientTLSInfo.HandshakeFailure = logTLSHandshakeFailureFunc("rejected connection on client endpoint")
 		cfg.PeerTLSInfo.HandshakeFailure = logTLSHandshakeFailureFunc("rejected connection on peer endpoint")
+		if cfg.ClientTLSInfo.CRLFile != "" && cfg.ClientTLSInfo.Logger == nil {
+			cfg.ClientTLSInfo.Logger = cfg.logger
+		}
+		if cfg.PeerTLSInfo.CRLFile != "" && cfg.PeerTLSInfo.Logger == nil {
+			cfg.PeerTLSInfo.Logger = cfg.logger
+		}
 
 	default:
 		return fmt.Errorf("unknown logger option %q", cfg.Logger)

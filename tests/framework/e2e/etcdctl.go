@@ -412,13 +412,13 @@ func (ctl *EtcdctlV3) flags() map[string]string {
 			fmap["insecure-transport"] = "false"
 			fmap["insecure-skip-tls-verify"] = "true"
 		} else if ctl.cfg.RevokeCerts {
-			fmap["cacert"] = CaPath
-			fmap["cert"] = RevokedCertPath
-			fmap["key"] = RevokedPrivateKeyPath
+			fmap["cacert"] = ctl.cfg.CaFile()
+			fmap["cert"] = ctl.cfg.RevokedCertFile()
+			fmap["key"] = ctl.cfg.RevokedPrivateKeyFile()
 		} else {
-			fmap["cacert"] = CaPath
-			fmap["cert"] = CertPath
-			fmap["key"] = PrivateKeyPath
+			fmap["cacert"] = ctl.cfg.CaFile()
+			fmap["cert"] = ctl.cfg.CertFile()
+			fmap["key"] = ctl.cfg.PrivateKeyFile()
 		}
 	}
 	fmap["endpoints"] = strings.Join(ctl.endpoints, ",")
