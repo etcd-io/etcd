@@ -56,6 +56,10 @@ func (e integrationRunner) NewCluster(ctx context.Context, tb testing.TB, opts .
 		DisableStrictReconfigCheck: !cfg.StrictReconfigCheck,
 		AuthToken:                  cfg.AuthToken,
 		SnapshotCount:              cfg.SnapshotCount,
+		ClientCertAuthEnabled:      cfg.ClientCertAuth,
+	}
+	if cfg.ClientCertAuth && cfg.ClientTLS != config.ManualTLS {
+		tb.Fatalf("ClientCertAuth requires ClientTLS %q, got %q", config.ManualTLS, cfg.ClientTLS)
 	}
 	integrationCfg.ClientTLS, err = tlsInfo(tb, cfg.ClientTLS)
 	if err != nil {

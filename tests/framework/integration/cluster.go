@@ -169,6 +169,9 @@ type ClusterConfig struct {
 	LeaseCheckpointInterval time.Duration
 	LeaseCheckpointPersist  bool
 
+	// ClientCertAuthEnabled makes the server authenticate clients by their certificate CommonName.
+	ClientCertAuthEnabled bool
+
 	WatchProgressNotifyInterval time.Duration
 	MaxLearners                 int
 	DisableStrictReconfigCheck  bool
@@ -282,6 +285,7 @@ func (c *Cluster) MustNewMember(t testutil.TB) *Member {
 			EnableLeaseCheckpoint:       c.Cfg.EnableLeaseCheckpoint,
 			LeaseCheckpointInterval:     c.Cfg.LeaseCheckpointInterval,
 			LeaseCheckpointPersist:      c.Cfg.LeaseCheckpointPersist,
+			ClientCertAuthEnabled:       c.Cfg.ClientCertAuthEnabled,
 			WatchProgressNotifyInterval: c.Cfg.WatchProgressNotifyInterval,
 			MaxLearners:                 c.Cfg.MaxLearners,
 			DisableStrictReconfigCheck:  c.Cfg.DisableStrictReconfigCheck,
@@ -612,6 +616,7 @@ type MemberConfig struct {
 	EnableLeaseCheckpoint       bool
 	LeaseCheckpointInterval     time.Duration
 	LeaseCheckpointPersist      bool
+	ClientCertAuthEnabled       bool
 	WatchProgressNotifyInterval time.Duration
 	MaxLearners                 int
 	DisableStrictReconfigCheck  bool
@@ -646,6 +651,7 @@ func MustNewMember(t testutil.TB, mcfg MemberConfig) *Member {
 		t.Fatal(err)
 	}
 	m.ClientTLSInfo = mcfg.ClientTLS
+	m.ClientCertAuthEnabled = mcfg.ClientCertAuthEnabled
 
 	m.Name = mcfg.Name
 

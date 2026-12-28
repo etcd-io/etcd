@@ -70,10 +70,6 @@ func ctlV3AuthEnable(cx ctlCtx) error {
 	return e2e.SpawnWithExpectWithEnv(cmdArgs, cx.envMap, expect.ExpectedResponse{Value: "Authentication Enabled"})
 }
 
-func ctlV3PutFailPerm(cx ctlCtx, key, val string) error {
-	return e2e.SpawnWithExpectWithEnv(append(cx.PrefixArgs(), "put", key, val), cx.envMap, expect.ExpectedResponse{Value: "permission denied"})
-}
-
 func authSetupTestUser(cx ctlCtx) {
 	err := ctlV3User(cx, []string{"add", "test-user", "--interactive=false"}, "User test-user created", []string{"pass"})
 	require.NoError(cx.t, err)
@@ -84,28 +80,6 @@ func authSetupTestUser(cx ctlCtx) {
 	cmd := append(cx.PrefixArgs(), "role", "grant-permission", "test-role", "readwrite", "foo")
 	err = e2e.SpawnWithExpectWithEnv(cmd, cx.envMap, expect.ExpectedResponse{Value: "Role test-role updated"})
 	require.NoError(cx.t, err)
-}
-
-func authTestCertCN(cx ctlCtx) {
-	require.NoError(cx.t, authEnable(cx))
-
-	cx.user, cx.pass = "root", "root"
-	require.NoError(cx.t, ctlV3User(cx, []string{"add", "example.com", "--interactive=false"}, "User example.com created", []string{""}))
-	require.NoError(cx.t, e2e.SpawnWithExpectWithEnv(append(cx.PrefixArgs(), "role", "add", "test-role"), cx.envMap, expect.ExpectedResponse{Value: "Role test-role created"}))
-	require.NoError(cx.t, ctlV3User(cx, []string{"grant-role", "example.com", "test-role"}, "Role test-role is granted to user example.com", nil))
-
-	// grant a new key
-	require.NoError(cx.t, ctlV3RoleGrantPermission(cx, "test-role", grantingPerm{true, true, "hoo", "", false}))
-
-	// try a granted key
-	cx.user, cx.pass = "", ""
-	if err := ctlV3Put(cx, "hoo", "bar", ""); err != nil {
-		cx.t.Error(err)
-	}
-
-	// try a non-granted key
-	cx.user, cx.pass = "", ""
-	require.ErrorContains(cx.t, ctlV3PutFailPerm(cx, "baz", "bar"), "permission denied")
 }
 
 func authTestWatch(cx ctlCtx) {
@@ -229,50 +203,6 @@ func authTestEndpointHealth(cx ctlCtx) {
 	proc.Wait()
 	response := strings.Join(proc.Lines(), "\n")
 	require.Contains(cx.t, response, "is healthy: successfully")
-}
-
-func certCNAndUsername(cx ctlCtx, noPassword bool) {
-	require.NoError(cx.t, authEnable(cx))
-
-	cx.user, cx.pass = "root", "root"
-	authSetupTestUser(cx)
-
-	if noPassword {
-		require.NoError(cx.t, ctlV3User(cx, []string{"add", "example.com", "--no-password"}, "User example.com created", []string{""}))
-	} else {
-		require.NoError(cx.t, ctlV3User(cx, []string{"add", "example.com", "--interactive=false"}, "User example.com created", []string{""}))
-	}
-	require.NoError(cx.t, e2e.SpawnWithExpectWithEnv(append(cx.PrefixArgs(), "role", "add", "test-role-cn"), cx.envMap, expect.ExpectedResponse{Value: "Role test-role-cn created"}))
-	require.NoError(cx.t, ctlV3User(cx, []string{"grant-role", "example.com", "test-role-cn"}, "Role test-role-cn is granted to user example.com", nil))
-
-	// grant a new key for CN based user
-	require.NoError(cx.t, ctlV3RoleGrantPermission(cx, "test-role-cn", grantingPerm{true, true, "hoo", "", false}))
-
-	// grant a new key for username based user
-	require.NoError(cx.t, ctlV3RoleGrantPermission(cx, "test-role", grantingPerm{true, true, "bar", "", false}))
-
-	// try a granted key for CN based user
-	cx.user, cx.pass = "", ""
-	require.NoError(cx.t, ctlV3Put(cx, "hoo", "bar", ""))
-
-	// try a granted key for username based user
-	cx.user, cx.pass = "test-user", "pass"
-	require.NoError(cx.t, ctlV3Put(cx, "bar", "bar", ""))
-
-	// try a non-granted key for both of them
-	cx.user, cx.pass = "", ""
-	require.ErrorContains(cx.t, ctlV3PutFailPerm(cx, "baz", "bar"), "permission denied")
-
-	cx.user, cx.pass = "test-user", "pass"
-	require.ErrorContains(cx.t, ctlV3PutFailPerm(cx, "baz", "bar"), "permission denied")
-}
-
-func authTestCertCNAndUsername(cx ctlCtx) {
-	certCNAndUsername(cx, false)
-}
-
-func authTestCertCNAndUsernameNoPassword(cx ctlCtx) {
-	certCNAndUsername(cx, true)
 }
 
 func ctlV3EndpointHealth(cx ctlCtx) error {
