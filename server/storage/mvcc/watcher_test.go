@@ -226,6 +226,32 @@ func TestWatchResponseEventsNotSharedAcrossWatchers(t *testing.T) {
 	}
 }
 
+func TestWatchPutDoesNotRetainCallerKey(t *testing.T) {
+	b, _ := betesting.NewDefaultTmpBackend(t)
+	s := New(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
+	defer cleanup(s, b)
+
+	w := s.NewWatchStream()
+	defer w.Close()
+
+	key := []byte("foo")
+	id, err := w.Watch(t.Context(), 0, key, nil, 0)
+	if err != nil {
+		t.Fatalf("failed to create watcher: %v", err)
+	}
+
+	s.Put(key, []byte("bar"), lease.NoLease)
+	copy(key, []byte("boo"))
+
+	resp := collectWatchResponsesForWatchers(t, w.Chan(), id)[id]
+	if len(resp.Events) != 1 {
+		t.Fatalf("watch returned %d events, want 1", len(resp.Events))
+	}
+	if got := string(resp.Events[0].Kv.Key); got != "foo" {
+		t.Errorf("event key = %q, want %q", got, "foo")
+	}
+}
+
 func collectWatchResponsesForWatchers(t *testing.T, ch <-chan WatchResponse, watcherIDs ...WatchID) map[WatchID]WatchResponse {
 	t.Helper()
 	target := make(map[WatchID]struct{}, len(watcherIDs))
