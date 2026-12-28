@@ -20,7 +20,38 @@ import (
 
 	"github.com/Masterminds/semver/v3"
 	"github.com/stretchr/testify/assert"
+
+	"go.etcd.io/etcd/client/pkg/v3/transport"
 )
+
+func TestTLSArgsCustomCertificates(t *testing.T) {
+	cfg := NewConfigTLS()
+	cfg.ServerConfig.ClientTLSInfo = transport.TLSInfo{
+		CertFile: "server.crt", KeyFile: "server.key", TrustedCAFile: "client-ca.crt", ClientCertAuth: true,
+	}
+	cfg.ServerConfig.PeerTLSInfo = transport.TLSInfo{
+		CertFile: "peer.crt", KeyFile: "peer.key", TrustedCAFile: "peer-ca.crt", ClientCertAuth: true,
+	}
+	assert.Equal(t, []string{
+		"--cert-file", "server.crt", "--key-file", "server.key", "--trusted-ca-file", "client-ca.crt", "--client-cert-auth",
+		"--peer-cert-file", "peer.crt", "--peer-key-file", "peer.key", "--peer-trusted-ca-file", "peer-ca.crt", "--peer-client-cert-auth",
+	}, cfg.TLSArgs())
+}
+
+func TestTLSArgsIncompleteCertificatePairs(t *testing.T) {
+	// Unit tests do not initialize the fixture paths used by the e2e suite.
+	oldCert, oldKey := CertPath, PrivateKeyPath
+	t.Cleanup(func() { CertPath, PrivateKeyPath = oldCert, oldKey })
+	CertPath, PrivateKeyPath = "fixture.crt", "fixture.key"
+
+	cfg := NewConfigTLS()
+	cfg.ServerConfig.ClientTLSInfo.CertFile = "server.crt"
+	cfg.ServerConfig.PeerTLSInfo.KeyFile = "peer.key"
+	assert.Equal(t, []string{
+		"--cert-file", "server.crt", "--key-file", "", "--trusted-ca-file", CaPath,
+		"--peer-cert-file", "", "--peer-key-file", "peer.key", "--peer-trusted-ca-file", CaPath,
+	}, cfg.TLSArgs())
+}
 
 func TestEtcdServerProcessConfig(t *testing.T) {
 	v3_7_0 := *semver.New(3, 7, 0, "", "")
