@@ -799,6 +799,21 @@ func TestUndefinedAutoCompactionModeValidate(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestMaxLearnersValidate(t *testing.T) {
+	t.Run("negative_max_learners_rejected", func(t *testing.T) {
+		cfg := *NewConfig()
+		cfg.MaxLearners = -1
+		err := cfg.Validate()
+		require.ErrorContains(t, err, "--max-learners must be >= 0")
+	})
+
+	t.Run("zero_max_learners_allowed", func(t *testing.T) {
+		cfg := *NewConfig()
+		cfg.MaxLearners = 0
+		require.NoError(t, cfg.Validate())
+	})
+}
+
 func TestMatchNewConfigAddFlags(t *testing.T) {
 	cfg := NewConfig()
 	fs := flag.NewFlagSet("etcd", flag.ContinueOnError)

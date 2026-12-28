@@ -1023,6 +1023,9 @@ func (cfg *Config) Validate() error {
 	if cfg.CompactHashCheckTime <= 0 {
 		return fmt.Errorf("--compact-hash-check-time must be >0 (set to %v)", cfg.CompactHashCheckTime)
 	}
+	if cfg.MaxLearners < 0 {
+		return fmt.Errorf("--max-learners must be >= 0 (set to %d)", cfg.MaxLearners)
+	}
 
 	// If `--name` isn't configured, then multiple members may have the same "default" name.
 	// When adding a new member with the "default" name as well, etcd may regards its peerURL
