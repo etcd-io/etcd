@@ -68,3 +68,18 @@ func TestSimpleTokenAssign(t *testing.T) {
 		t.Errorf("expected ok == false after user is invalidated")
 	}
 }
+
+func TestSimpleTokenAssignMissingParams(t *testing.T) {
+	tp := newTokenProviderSimple(zaptest.NewLogger(t), dummyIndexWaiter, simpleTokenTTLDefault)
+	tp.enable()
+	defer tp.disable()
+
+	if _, err := tp.assign(t.Context(), "user1", 0); err == nil {
+		t.Fatal("expected error when AuthenticateParamIndex is missing")
+	}
+
+	ctxWithIndex := context.WithValue(t.Context(), AuthenticateParamIndex{}, uint64(1))
+	if _, err := tp.assign(ctxWithIndex, "user1", 0); err == nil {
+		t.Fatal("expected error when AuthenticateParamSimpleTokenPrefix is missing")
+	}
+}
