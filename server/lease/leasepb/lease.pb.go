@@ -24,12 +24,13 @@ const (
 )
 
 type Lease struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ID            int64                  `protobuf:"varint,1,opt,name=ID,proto3" json:"ID,omitempty"`
-	TTL           int64                  `protobuf:"varint,2,opt,name=TTL,proto3" json:"TTL,omitempty"`
-	RemainingTTL  int64                  `protobuf:"varint,3,opt,name=RemainingTTL,proto3" json:"RemainingTTL,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state                protoimpl.MessageState `protogen:"open.v1"`
+	ID                   int64                  `protobuf:"varint,1,opt,name=ID,proto3" json:"ID,omitempty"`
+	TTL                  int64                  `protobuf:"varint,2,opt,name=TTL,proto3" json:"TTL,omitempty"`
+	RemainingTTL         int64                  `protobuf:"varint,3,opt,name=RemainingTTL,proto3" json:"RemainingTTL,omitempty"`
+	CheckpointGeneration int64                  `protobuf:"varint,4,opt,name=CheckpointGeneration,proto3" json:"CheckpointGeneration,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *Lease) Reset() {
@@ -79,6 +80,13 @@ func (x *Lease) GetTTL() int64 {
 func (x *Lease) GetRemainingTTL() int64 {
 	if x != nil {
 		return x.RemainingTTL
+	}
+	return 0
+}
+
+func (x *Lease) GetCheckpointGeneration() int64 {
+	if x != nil {
+		return x.CheckpointGeneration
 	}
 	return 0
 }
@@ -175,11 +183,12 @@ var File_lease_proto protoreflect.FileDescriptor
 
 const file_lease_proto_rawDesc = "" +
 	"\n" +
-	"\vlease.proto\x12\aleasepb\x1a\x1fetcd/api/etcdserverpb/rpc.proto\"M\n" +
+	"\vlease.proto\x12\aleasepb\x1a\x1fetcd/api/etcdserverpb/rpc.proto\"\x81\x01\n" +
 	"\x05Lease\x12\x0e\n" +
 	"\x02ID\x18\x01 \x01(\x03R\x02ID\x12\x10\n" +
 	"\x03TTL\x18\x02 \x01(\x03R\x03TTL\x12\"\n" +
-	"\fRemainingTTL\x18\x03 \x01(\x03R\fRemainingTTL\"t\n" +
+	"\fRemainingTTL\x18\x03 \x01(\x03R\fRemainingTTL\x122\n" +
+	"\x14CheckpointGeneration\x18\x04 \x01(\x03R\x14CheckpointGeneration\"t\n" +
 	"\x14LeaseInternalRequest\x12\\\n" +
 	"\x16LeaseTimeToLiveRequest\x18\x01 \x01(\v2$.etcdserverpb.LeaseTimeToLiveRequestR\x16LeaseTimeToLiveRequest\"x\n" +
 	"\x15LeaseInternalResponse\x12_\n" +
