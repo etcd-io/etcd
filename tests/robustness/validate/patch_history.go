@@ -137,7 +137,6 @@ func patchOperations(
 			continue
 		}
 		var txnRevision int64
-		var persisted bool
 		var provenPersisted bool
 		for _, etcdOp := range request.Txn.AllOperations() {
 			switch etcdOp.Type {
@@ -146,9 +145,6 @@ func patchOperations(
 				arg, ok := putArgs[kv]
 				if !ok {
 					continue
-				}
-				if arg.persistedCount > 0 {
-					persisted = true
 				}
 				if arg.clientCount != 1 {
 					continue
@@ -168,9 +164,6 @@ func patchOperations(
 				if !ok {
 					continue
 				}
-				if arg.persistedCount > 0 {
-					persisted = true
-				}
 				if arg.clientCount != 1 {
 					continue
 				}
@@ -188,12 +181,11 @@ func patchOperations(
 				panic(fmt.Sprintf("unknown operation type %q", etcdOp.Type))
 			}
 		}
-		uniqueTxn := isUniqueTxn(request.Txn, putArgs, delArgs)
-		if uniqueTxn && !persisted {
+		if !provenPersisted && isUniqueTxn(request.Txn, putArgs, delArgs) {
 			// Remove non persisted operations
 			continue
 		}
-		if (uniqueTxn && persisted) || provenPersisted {
+		if provenPersisted {
 			if txnRevision != 0 {
 				op.Output = model.MaybeEtcdResponse{Persisted: true, PersistedRevision: txnRevision}
 			} else {

@@ -450,6 +450,32 @@ func TestPatchHistory(t *testing.T) {
 			expectedRemainingOperations: []porcupine.Operation{},
 		},
 		{
+			name: "failed txn with shared delete and missing unique put is dropped",
+			historyFunc: func(h *model.AppendableHistory) {
+				h.AppendTxn(nil, []clientv3.Op{clientv3.OpDelete("key1"), clientv3.OpPut("key2", "value")}, nil, 100, 200, nil, errors.New("failed"))
+				h.AppendDelete("key1", 300, 400, &clientv3.DeleteResponse{}, nil)
+			},
+			persistedRequest: []model.EtcdRequest{
+				deleteRequest("key1"),
+			},
+			expectedRemainingOperations: []porcupine.Operation{
+				{Return: 400, Output: txnResponse(0, model.EtcdOperationResult{})},
+			},
+		},
+		{
+			name: "failed txn with shared put and missing unique delete is dropped",
+			historyFunc: func(h *model.AppendableHistory) {
+				h.AppendTxn(nil, []clientv3.Op{clientv3.OpPut("key1", "value"), clientv3.OpDelete("key2")}, nil, 100, 200, nil, errors.New("failed"))
+				h.AppendPut("key1", "value", 300, 400, &clientv3.PutResponse{}, nil)
+			},
+			persistedRequest: []model.EtcdRequest{
+				putRequest("key1", "value"),
+			},
+			expectedRemainingOperations: []porcupine.Operation{
+				{Return: 400, Output: txnResponse(0, model.EtcdOperationResult{})},
+			},
+		},
+		{
 			name: "failed txn empty/put&delete is dropped",
 			historyFunc: func(h *model.AppendableHistory) {
 				h.AppendTxn(nil, []clientv3.Op{}, []clientv3.Op{clientv3.OpPut("key", "value1"), clientv3.OpDelete("key")}, 100, 200, nil, errors.New("failed"))
