@@ -151,6 +151,9 @@ type watcher struct {
 	// streams holds all the active grpc streams keyed by ctx value.
 	streams map[string]*watchGRPCStream
 	lg      *zap.Logger
+
+	// maxBufferSize is the maximum number of WatchResponse messages buffered per watcher stream (0 = unlimited).
+	maxBufferSize int
 }
 
 // watchGRPCStream tracks all watch resources attached to a single grpc stream.
@@ -187,6 +190,9 @@ type watchGRPCStream struct {
 	resumec chan struct{}
 	// closeErr is the error that closed the watch stream
 	closeErr error
+
+	// maxBufferSize is the maximum number of WatchResponse messages buffered per watcher stream (0 = unlimited).
+	maxBufferSize int
 
 	lg *zap.Logger
 }
@@ -234,6 +240,9 @@ type watcherStream struct {
 	outc chan WatchResponse
 	// recvc buffers watch responses before publishing
 	recvc chan *WatchResponse
+	// closec is closed alongside recvc when watchGRPCStream shuts down this substream,
+	// so serveSubstream still exits promptly while recvc is paused due to backpressure.
+	closec chan struct{}
 	// donec closes when the watcherStream goroutine stops.
 	donec chan struct{}
 	// closing is set to true when stream should be scheduled to shutdown.
@@ -243,10 +252,21 @@ type watcherStream struct {
 
 	// buf holds all events received from etcd but not yet consumed by the client
 	buf []*WatchResponse
+	// maxBufferSize is the maximum number of WatchResponse messages that can be buffered (0 = unlimited).
+	maxBufferSize int
+	// lastBufFullLogTime rate-limits backpressure warning logs.
+	lastBufFullLogTime time.Time
 	// bufLogger tracks buffer backlog and rate-limits warning logs.
 	bufLogger *blockLogger
 	// bufWaitStartTime is set while the first response in buf is waiting for outc.
 	bufWaitStartTime time.Time
+}
+
+func (ws *watcherStream) closeRecv() {
+	close(ws.recvc)
+	if ws.closec != nil {
+		close(ws.closec)
+	}
 }
 
 func NewWatcher(c *Client) Watcher {
@@ -261,6 +281,7 @@ func NewWatchFromWatchClient(wc pb.WatchClient, c *Client) Watcher {
 	if c != nil {
 		w.callOpts = c.callOpts
 		w.lg = c.GetLogger()
+		w.maxBufferSize = c.cfg.MaxWatcherBufferSize
 	}
 	return w
 }
@@ -281,20 +302,21 @@ func (vc *valCtx) Err() error                  { return nil }
 func (w *watcher) newWatcherGRPCStream(inctx context.Context) *watchGRPCStream {
 	ctx, cancel := context.WithCancel(&valCtx{inctx})
 	wgs := &watchGRPCStream{
-		owner:      w,
-		remote:     w.remote,
-		callOpts:   w.callOpts,
-		ctx:        ctx,
-		ctxKey:     streamKeyFromCtx(inctx),
-		cancel:     cancel,
-		substreams: make(map[int64]*watcherStream),
-		respc:      make(chan *pb.WatchResponse),
-		reqc:       make(chan watchStreamRequest),
-		donec:      make(chan struct{}),
-		errc:       make(chan error, 1),
-		closingc:   make(chan *watcherStream),
-		resumec:    make(chan struct{}),
-		lg:         w.lg,
+		owner:         w,
+		remote:        w.remote,
+		callOpts:      w.callOpts,
+		ctx:           ctx,
+		ctxKey:        streamKeyFromCtx(inctx),
+		cancel:        cancel,
+		substreams:    make(map[int64]*watcherStream),
+		respc:         make(chan *pb.WatchResponse),
+		reqc:          make(chan watchStreamRequest),
+		donec:         make(chan struct{}),
+		errc:          make(chan error, 1),
+		closingc:      make(chan *watcherStream),
+		resumec:       make(chan struct{}),
+		maxBufferSize: w.maxBufferSize,
+		lg:            w.lg,
 	}
 	go wgs.run()
 	return wgs
@@ -468,7 +490,7 @@ func (w *watchGRPCStream) addSubstream(resp *pb.WatchResponse, ws *watcherStream
 	if resp.WatchId == InvalidWatchID || (resp.Canceled && resp.CancelReason != "") {
 		w.closeErr = v3rpc.Error(errors.New(resp.CancelReason))
 		// failed; no channel
-		close(ws.recvc)
+		ws.closeRecv()
 		return
 	}
 	ws.id = resp.WatchId
@@ -522,13 +544,13 @@ func (w *watchGRPCStream) run() {
 		// shutdown substreams and resuming substreams
 		for _, ws := range w.substreams {
 			if _, ok := closing[ws]; !ok {
-				close(ws.recvc)
+				ws.closeRecv()
 				closing[ws] = struct{}{}
 			}
 		}
 		for _, ws := range w.resuming {
 			if _, ok := closing[ws]; ws != nil && !ok {
-				close(ws.recvc)
+				ws.closeRecv()
 				closing[ws] = struct{}{}
 			}
 		}
@@ -562,7 +584,9 @@ func (w *watchGRPCStream) run() {
 					id:      InvalidWatchID,
 					outc:    outc,
 					// unbuffered so resumes won't cause repeat events
-					recvc: make(chan *WatchResponse),
+					recvc:         make(chan *WatchResponse),
+					closec:        make(chan struct{}),
+					maxBufferSize: w.maxBufferSize,
 				}
 				if ws.initReq.watchBufLogEnabled {
 					ws.bufLogger = w.newWatcherStreamBufLogger(ws, time.Now)
@@ -621,7 +645,7 @@ func (w *watchGRPCStream) run() {
 				delete(cancelSet, pbresp.WatchId)
 				if ws, ok := w.substreams[pbresp.WatchId]; ok {
 					// signal to stream goroutine to update closingc
-					close(ws.recvc)
+					ws.closeRecv()
 					closing[ws] = struct{}{}
 				}
 
@@ -811,15 +835,26 @@ func (w *watchGRPCStream) serveSubstream(ws *watcherStream, resumec chan struct{
 	}()
 
 	emptyWr := &WatchResponse{Header: &pb.ResponseHeader{}}
+	bufPaused := false
 	for {
 		curWr := emptyWr
 		outc := ws.outc
+		recvc := ws.recvc
 
 		if len(ws.buf) > 0 {
 			curWr = ws.buf[0]
 			w.startBufWait(ws)
 		} else {
 			outc = nil
+		}
+		if ws.maxBufferSize > 0 && len(ws.buf) >= ws.maxBufferSize {
+			recvc = nil
+			if !bufPaused {
+				bufPaused = true
+				w.logBufBackpressure(ws)
+			}
+		} else {
+			bufPaused = false
 		}
 		select {
 		case outc <- *curWr:
@@ -829,7 +864,10 @@ func (w *watchGRPCStream) serveSubstream(ws *watcherStream, resumec chan struct{
 			}
 			ws.buf[0] = nil
 			ws.buf = ws.buf[1:]
-		case wr, ok := <-ws.recvc:
+			if len(ws.buf) == 0 {
+				ws.buf = nil
+			}
+		case wr, ok := <-recvc:
 			if !ok {
 				// shutdown from closeSubstream
 				return
@@ -876,8 +914,10 @@ func (w *watchGRPCStream) serveSubstream(ws *watcherStream, resumec chan struct{
 				continue
 			}
 
-			// TODO pause channel if buffer gets too large
 			ws.buf = append(ws.buf, wr)
+		case <-ws.closec:
+			// shutdown from closeSubstream while recvc is paused
+			return
 		case <-w.ctx.Done():
 			return
 		case <-ws.initReq.ctx.Done():
@@ -889,6 +929,25 @@ func (w *watchGRPCStream) serveSubstream(ws *watcherStream, resumec chan struct{
 		}
 	}
 	// lazily send cancel message if events on missing id
+}
+
+func (w *watchGRPCStream) logBufBackpressure(ws *watcherStream) {
+	if w.lg == nil {
+		return
+	}
+	now := time.Now()
+	if !ws.lastBufFullLogTime.IsZero() && now.Sub(ws.lastBufFullLogTime) < watcherStreamBufWarningInterval {
+		return
+	}
+	ws.lastBufFullLogTime = now
+	w.lg.Warn(
+		"watcher substream buffer reached limit; applying backpressure until subscriber consumes responses",
+		zap.Int64("watch-id", ws.id),
+		zap.String("range-start", ws.initReq.key),
+		zap.String("range-end", ws.initReq.end),
+		zap.Int("buffer-size", len(ws.buf)),
+		zap.Int("max-buffer-size", ws.maxBufferSize),
+	)
 }
 
 func (w *watchGRPCStream) startBufWait(ws *watcherStream) {
