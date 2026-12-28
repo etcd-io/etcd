@@ -200,6 +200,7 @@ func executeTxn(ctx context.Context, lg *zap.Logger, txnWrite mvcc.TxnWrite, rt 
 
 func checkTxn(trace *traceutil.Trace, rv mvcc.ReadView, rt *pb.TxnRequest, lessor lease.Lessor, txnPath []bool) (int, error) {
 	txnCount := 0
+	puts := 0
 	reqs := rt.Success
 	if !txnPath[0] {
 		reqs = rt.Failure
@@ -211,6 +212,7 @@ func checkTxn(trace *traceutil.Trace, rv mvcc.ReadView, rt *pb.TxnRequest, lesso
 		case *pb.RequestOp_RequestRange:
 			err = checkRange(rv, tv.RequestRange)
 		case *pb.RequestOp_RequestPut:
+			puts++
 			err = checkPut(trace, rv, lessor, tv.RequestPut)
 		case *pb.RequestOp_RequestDeleteRange:
 		case *pb.RequestOp_RequestTxn:
@@ -223,6 +225,11 @@ func checkTxn(trace *traceutil.Trace, rv mvcc.ReadView, rt *pb.TxnRequest, lesso
 		if err != nil {
 			return 0, err
 		}
+	}
+	if puts > 1 {
+		// An update typically records four MVCC steps and two subtrace
+		// markers. Leave room for the request check and Raft timing too.
+		trace.GrowSteps(6*puts + 2)
 	}
 	return txnCount, nil
 }

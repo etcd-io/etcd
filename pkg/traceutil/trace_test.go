@@ -91,6 +91,17 @@ func TestCreate(t *testing.T) {
 	}
 }
 
+func TestGrowSteps(t *testing.T) {
+	tr := TODO()
+	tr.Step("first")
+	first := tr.steps[0]
+	tr.GrowSteps(16)
+	require.Equal(t, []step{first}, tr.steps)
+	require.GreaterOrEqual(t, cap(tr.steps)-len(tr.steps), 16)
+	tr.Step("last")
+	require.Equal(t, "last", tr.steps[1].msg)
+}
+
 func TestLog(t *testing.T) {
 	tests := []struct {
 		name           string

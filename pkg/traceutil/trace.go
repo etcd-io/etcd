@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strings"
 	"time"
 
@@ -139,6 +140,11 @@ func (t *Trace) StartSubTrace(fields ...Field) {
 // All steps in the subtrace will log out the input fields of this function
 func (t *Trace) StopSubTrace(fields ...Field) {
 	t.steps = append(t.steps, step{fields: fields, isSubTraceEnd: true})
+}
+
+// GrowSteps reserves space for n additional steps without recording them.
+func (t *Trace) GrowSteps(n int) {
+	t.steps = slices.Grow(t.steps, n)
 }
 
 // Step adds step to trace
