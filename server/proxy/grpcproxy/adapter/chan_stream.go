@@ -61,7 +61,10 @@ func (ss *chanServerStream) SetHeader(md metadata.MD) error {
 }
 
 func (ss *chanServerStream) SetTrailer(md metadata.MD) {
-	ss.trailerc <- md
+	select {
+	case ss.trailerc <- md:
+	case <-ss.Context().Done(): //nolint:staticcheck // TODO: remove for a supported version
+	}
 }
 
 // chanClientStream implements grpc.ClientStream with a chanStream
