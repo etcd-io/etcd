@@ -437,6 +437,14 @@ func (sws *serverWatchStream) sendLoop() {
 				return
 			}
 
+			if wresp.CompactRevision != 0 && wresp.WatchID != clientv3.InvalidWatchID {
+				sws.mu.Lock()
+				delete(sws.progress, wresp.WatchID)
+				delete(sws.prevKV, wresp.WatchID)
+				delete(sws.fragment, wresp.WatchID)
+				sws.mu.Unlock()
+			}
+
 			start := time.Now()
 
 			// TODO(fuweid): do we still need copy here?
@@ -507,6 +515,10 @@ func (sws *serverWatchStream) sendLoop() {
 			}
 			sws.mu.Unlock()
 
+			if canceled {
+				delete(ids, wresp.WatchID)
+			}
+
 			totalDur := time.Since(start)
 			watchSendLoopWatchStreamDuration.Observe(totalDur.Seconds())
 			watchSendLoopWatchStreamDurationPerEvent.Observe(totalDur.Seconds() / float64(len(evs)))
@@ -548,6 +560,9 @@ func (sws *serverWatchStream) sendLoop() {
 							streamFailures.WithLabelValues("send", "watch").Inc()
 						}
 						return
+					}
+					if v.CompactRevision != 0 {
+						delete(ids, wid)
 					}
 				}
 				delete(pending, wid)

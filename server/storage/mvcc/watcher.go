@@ -126,13 +126,20 @@ func (ws *watchStream) Watch(ctx context.Context, id WatchID, key, end []byte, s
 	}
 
 	if id == clientv3.AutoWatchID {
-		for ws.watchers[ws.nextID] != nil {
+		for w := ws.watchers[ws.nextID]; w != nil; w = ws.watchers[ws.nextID] {
+			if w.compacted.Load() {
+				ws.dropWatcher(ws.nextID)
+				break
+			}
 			ws.nextID++
 		}
 		id = ws.nextID
 		ws.nextID++
-	} else if _, ok := ws.watchers[id]; ok {
-		return -1, ErrWatcherDuplicateID
+	} else if w, ok := ws.watchers[id]; ok {
+		if !w.compacted.Load() {
+			return -1, ErrWatcherDuplicateID
+		}
+		ws.dropWatcher(id)
 	}
 
 	w, c := ws.watchable.watch(key, end, startRev, id, ws.ch, fcs...)
@@ -144,6 +151,17 @@ func (ws *watchStream) Watch(ctx context.Context, id WatchID, key, end []byte, s
 	}
 	ws.watchers[id] = w
 	return id, nil
+}
+
+// dropWatcher removes a watcher that has already left the watchable store,
+// such as one cancelled by compaction, from the stream's bookkeeping.
+// The caller must hold ws.mu.
+func (ws *watchStream) dropWatcher(id WatchID) {
+	if cancel, ok := ws.cancels[id]; ok {
+		cancel()
+		delete(ws.cancels, id)
+	}
+	delete(ws.watchers, id)
 }
 
 func (ws *watchStream) Chan() <-chan WatchResponse {

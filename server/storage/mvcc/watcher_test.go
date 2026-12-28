@@ -29,6 +29,7 @@ import (
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.etcd.io/etcd/pkg/v3/traceutil"
 	"go.etcd.io/etcd/server/v3/lease"
 	betesting "go.etcd.io/etcd/server/v3/storage/backend/testing"
 )
@@ -469,6 +470,60 @@ func TestWatcherRequestProgressAll(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("failed to receive progress")
+	}
+}
+
+func TestWatcherCompactedWatcherStreamCleanup(t *testing.T) {
+	b, _ := betesting.NewDefaultTmpBackend(t)
+	s := newWatchableStore(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
+	defer cleanup(s, b)
+
+	testKey := []byte("foo")
+	otherKey := []byte("bar")
+	s.Put(testKey, []byte("1"), lease.NoLease)
+	rev := s.Put(testKey, []byte("2"), lease.NoLease)
+	if _, err := s.Compact(traceutil.TODO(), rev); err != nil {
+		t.Fatal(err)
+	}
+
+	w := s.NewWatchStream()
+	defer w.Close()
+
+	compactedID, err := w.Watch(t.Context(), 1, testKey, nil, rev-1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.syncWatchers()
+	select {
+	case resp := <-w.Chan():
+		if resp.WatchID != compactedID || resp.CompactRevision == 0 {
+			t.Fatalf("got %+v, want compacted response for watch %d", resp, compactedID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("failed to receive compacted watch response")
+	}
+
+	// A synced watcher on another key keeps the stream active.
+	if _, err := w.Watch(t.Context(), 2, otherKey, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// The compacted watcher must not prevent a progress response.
+	if !w.RequestProgressAll() {
+		t.Fatal("expected progress request to succeed")
+	}
+	select {
+	case resp := <-w.Chan():
+		if resp.WatchID != clientv3.InvalidWatchID {
+			t.Fatalf("got %+v, want progress response", resp)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("failed to receive progress response")
+	}
+
+	// The server already cancelled the compacted watcher, so its ID is free.
+	if _, err := w.Watch(t.Context(), compactedID, otherKey, nil, 0); err != nil {
+		t.Fatalf("expected compacted watch ID %d to be reusable, got %v", compactedID, err)
 	}
 }
 

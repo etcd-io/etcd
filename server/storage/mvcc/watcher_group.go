@@ -255,7 +255,7 @@ func (wg *watcherGroup) chooseAll(curRev, compactRev int64) int64 {
 		if w.minRev < compactRev {
 			select {
 			case w.ch <- WatchResponse{WatchID: w.id, CompactRevision: compactRev}:
-				w.compacted = true
+				w.compacted.Store(true)
 				wg.delete(w)
 			default:
 				// retry next time

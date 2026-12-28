@@ -16,6 +16,7 @@ package mvcc
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -171,7 +172,7 @@ func (s *watchableStore) cancelWatcher(wa *watcher) {
 		} else if wa.ch == nil {
 			// already canceled (e.g., cancel/close race)
 			break
-		} else if wa.compacted {
+		} else if wa.compacted.Load() {
 			watcherGauge.Dec()
 			break
 		}
@@ -522,6 +523,9 @@ func (s *watchableStore) progressIfSync(watchers map[WatchID]*watcher, responseW
 	rev := s.rev()
 	// Any watcher unsynced?
 	for _, w := range watchers {
+		if w.compacted.Load() {
+			continue
+		}
 		if _, ok := s.synced.watchers[w]; !ok {
 			return false
 		}
@@ -536,10 +540,13 @@ func (s *watchableStore) progressIfSync(watchers map[WatchID]*watcher, responseW
 	// notification will be broadcasted client-side if required
 	// (see dispatchEvent in client/v3/watch.go)
 	for _, w := range watchers {
+		if w.compacted.Load() {
+			continue
+		}
 		w.send(WatchResponse{WatchID: responseWatchID, Revision: rev})
 		return true
 	}
-	return true
+	return false
 }
 
 type watcher struct {
@@ -553,7 +560,7 @@ type watcher struct {
 	victim bool
 
 	// compacted is set when the watcher is removed because of compaction
-	compacted bool
+	compacted atomic.Bool
 
 	// restore is true when the watcher is being restored from leader snapshot
 	// which means that this watcher has just been moved from "synced" to "unsynced"
