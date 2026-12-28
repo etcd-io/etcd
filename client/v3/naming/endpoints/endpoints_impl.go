@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
@@ -29,6 +30,10 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/naming/endpoints/internal"
 )
+
+// resyncRetryInterval is how long the watch waits before it lists the endpoints
+// again after a failed list.
+const resyncRetryInterval = 100 * time.Millisecond
 
 type endpointManager struct {
 	// Client is an initialized etcd client.
@@ -100,6 +105,7 @@ func (m *endpointManager) NewWatchChannel(ctx context.Context) (WatchChannel, er
 
 	lg := m.client.GetLogger()
 	initUpdates := make([]*Update, 0, len(resp.Kvs))
+	watched := make(map[string]*Update, len(resp.Kvs))
 	for _, kv := range resp.Kvs {
 		var iup internal.Update
 		if err := json.Unmarshal(kv.Value, &iup); err != nil {
@@ -112,35 +118,35 @@ func (m *endpointManager) NewWatchChannel(ctx context.Context) (WatchChannel, er
 			Endpoint: Endpoint{Addr: iup.Addr, Metadata: iup.Metadata},
 		}
 		initUpdates = append(initUpdates, up)
+		watched[up.Key] = up
 	}
 
 	upch := make(chan []*Update, 1)
 	if len(initUpdates) > 0 {
 		upch <- initUpdates
 	}
-	go m.watch(ctx, resp.Header.Revision+1, upch)
+	go m.watch(ctx, resp.Header.Revision+1, watched, upch)
 	return upch, nil
 }
 
-func (m *endpointManager) watch(ctx context.Context, rev int64, upch chan []*Update) {
+// watch keeps upch populated with the endpoint updates of the target until ctx
+// is done. A watch can end before that, for example when the revision it
+// resumes from after a reconnect has been compacted. The endpoints still exist
+// in etcd, so instead of closing upch and leaving the caller with the endpoints
+// it saw last, the watch lists them again and watches on from that revision.
+func (m *endpointManager) watch(ctx context.Context, rev int64, watched map[string]*Update, upch chan []*Update) {
 	defer close(upch)
 
 	lg := m.client.GetLogger()
-	opts := []clientv3.OpOption{clientv3.WithRev(rev), clientv3.WithPrefix()}
 	key := m.target + "/"
-	wch := m.client.Watch(ctx, key, opts...)
 	for {
-		select {
-		case <-ctx.Done():
-			return
-		case wresp, ok := <-wch:
-			if !ok {
-				lg.Warn("watch closed", zap.String("target", m.target))
-				return
-			}
-			if wresp.Err() != nil {
-				lg.Warn("watch failed", zap.String("target", m.target), zap.Error(wresp.Err()))
-				return
+		wch := m.client.Watch(ctx, key, clientv3.WithRev(rev), clientv3.WithPrefix())
+
+		var watchErr error
+		for wresp := range wch {
+			if err := wresp.Err(); err != nil {
+				watchErr = err
+				break
 			}
 
 			deltaUps := make([]*Update, 0, len(wresp.Events))
@@ -169,6 +175,81 @@ func (m *endpointManager) watch(ctx context.Context, rev int64, upch chan []*Upd
 				upch <- deltaUps
 			}
 		}
+
+		if ctx.Err() != nil {
+			return
+		}
+
+		if watchErr != nil {
+			lg.Warn("watch failed, listing endpoints again", zap.String("target", m.target), zap.Error(watchErr))
+		} else {
+			lg.Warn("watch closed, listing endpoints again", zap.String("target", m.target))
+		}
+
+		var ok bool
+		if rev, ok = m.resync(ctx, watched, upch); !ok {
+			return
+		}
+	}
+}
+
+// resync lists the endpoints of the target again and reports the changes
+// against the ones watched so far on upch, so a caller that missed updates
+// catches up. It returns the revision to watch on from, and false when ctx is
+// done before the endpoints could be listed.
+func (m *endpointManager) resync(ctx context.Context, watched map[string]*Update, upch chan []*Update) (int64, bool) {
+	lg := m.client.GetLogger()
+	key := m.target + "/"
+	for {
+		resp, err := m.client.Get(ctx, key, clientv3.WithPrefix(), clientv3.WithSerializable())
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0, false
+			}
+			lg.Warn("list endpoints failed, retrying", zap.String("target", m.target), zap.Error(err))
+			select {
+			case <-ctx.Done():
+				return 0, false
+			case <-time.After(resyncRetryInterval):
+			}
+			continue
+		}
+
+		listed := make(map[string]*Update, len(resp.Kvs))
+		for _, kv := range resp.Kvs {
+			var iup internal.Update
+			if err := json.Unmarshal(kv.Value, &iup); err != nil {
+				lg.Warn("unmarshal endpoint update failed", zap.String("key", string(kv.Key)), zap.Error(err))
+				continue
+			}
+			listed[string(kv.Key)] = &Update{
+				Op:       Add,
+				Key:      string(kv.Key),
+				Endpoint: Endpoint{Addr: iup.Addr, Metadata: iup.Metadata},
+			}
+		}
+
+		deltaUps := make([]*Update, 0, len(listed)+len(watched))
+		for k := range watched {
+			if _, ok := listed[k]; !ok {
+				deltaUps = append(deltaUps, &Update{Op: Delete, Key: k})
+			}
+		}
+		for _, up := range listed {
+			deltaUps = append(deltaUps, up)
+		}
+
+		for k := range watched {
+			delete(watched, k)
+		}
+		for k, up := range listed {
+			watched[k] = up
+		}
+
+		if len(deltaUps) > 0 {
+			upch <- deltaUps
+		}
+		return resp.Header.Revision + 1, true
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	gresolver "google.golang.org/grpc/resolver"
@@ -26,6 +27,10 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/naming/endpoints"
 )
+
+// rewatchRetryInterval is how long the resolver waits before it tries to list
+// the endpoints again after a failure.
+const rewatchRetryInterval = 100 * time.Millisecond
 
 type builder struct {
 	c *clientv3.Client
@@ -49,6 +54,7 @@ func (b builder) Build(target gresolver.Target, cc gresolver.ClientConn, opts gr
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "resolver: failed to new endpoint manager: %s", err)
 	}
+	r.em = em
 	r.wch, err = em.NewWatchChannel(r.ctx)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "resolver: failed to new watch channer: %s", err)
@@ -70,6 +76,7 @@ func NewBuilder(client *clientv3.Client) (gresolver.Builder, error) {
 
 type resolver struct {
 	c      *clientv3.Client
+	em     endpoints.Manager
 	target string
 	cc     gresolver.ClientConn
 	wch    endpoints.WatchChannel
@@ -88,7 +95,13 @@ func (r *resolver) watch() {
 			return
 		case ups, ok := <-r.wch:
 			if !ok {
-				return
+				// The watch channel should only close with the resolver, but
+				// stopping here would leave gRPC with the endpoints it saw last,
+				// so list them again and watch on from there.
+				if !r.rewatch(allUps) {
+					return
+				}
+				continue
 			}
 
 			for _, up := range ups {
@@ -104,6 +117,33 @@ func (r *resolver) watch() {
 			r.cc.UpdateState(gresolver.State{Endpoints: eps})
 		}
 	}
+}
+
+// rewatch lists the endpoints again, passes them to gRPC and opens a new watch
+// channel, so the resolver recovers from a watch that ended. It returns false
+// once the resolver is closed.
+func (r *resolver) rewatch(allUps map[string]*endpoints.Update) bool {
+	for r.ctx.Err() == nil {
+		eps, err := r.em.List(r.ctx)
+		if err == nil {
+			clear(allUps)
+			for k, ep := range eps {
+				allUps[k] = &endpoints.Update{Op: endpoints.Add, Key: k, Endpoint: ep}
+			}
+			r.cc.UpdateState(gresolver.State{Endpoints: convertToGRPCEndpoint(allUps)})
+
+			if r.wch, err = r.em.NewWatchChannel(r.ctx); err == nil {
+				return true
+			}
+		}
+
+		select {
+		case <-r.ctx.Done():
+			return false
+		case <-time.After(rewatchRetryInterval):
+		}
+	}
+	return false
 }
 
 func convertToGRPCEndpoint(ups map[string]*endpoints.Update) []gresolver.Endpoint {
