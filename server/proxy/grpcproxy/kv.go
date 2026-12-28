@@ -23,6 +23,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/proxy/grpcproxy/cache"
 )
@@ -97,22 +98,33 @@ func (p *kvProxy) DeleteRange(ctx context.Context, r *pb.DeleteRangeRequest) (*p
 
 func (p *kvProxy) txnToCache(reqs []*pb.RequestOp, resps []*pb.ResponseOp) {
 	for i := range resps {
+		if i >= len(reqs) || reqs[i] == nil || resps[i] == nil {
+			continue
+		}
 		switch tv := resps[i].Response.(type) {
 		case *pb.ResponseOp_ResponsePut:
-			p.cache.Invalidate(reqs[i].GetRequestPut().Key, nil)
+			if rput := reqs[i].GetRequestPut(); rput != nil {
+				p.cache.Invalidate(rput.Key, nil)
+			}
 		case *pb.ResponseOp_ResponseDeleteRange:
-			rdr := reqs[i].GetRequestDeleteRange()
-			p.cache.Invalidate(rdr.Key, rdr.RangeEnd)
+			if rdr := reqs[i].GetRequestDeleteRange(); rdr != nil {
+				p.cache.Invalidate(rdr.Key, rdr.RangeEnd)
+			}
 		case *pb.ResponseOp_ResponseRange:
-			req := *(reqs[i].GetRequestRange())
-			req.Serializable = true
-			p.cache.Add(&req, tv.ResponseRange)
+			if rrange := reqs[i].GetRequestRange(); rrange != nil {
+				req := proto.Clone(rrange).(*pb.RangeRequest)
+				req.Serializable = true
+				p.cache.Add(req, tv.ResponseRange)
+			}
 		}
 	}
 }
 
 func (p *kvProxy) Txn(ctx context.Context, r *pb.TxnRequest) (*pb.TxnResponse, error) {
-	op := TxnRequestToOp(r)
+	op, err := txnRequestToOp(r)
+	if err != nil {
+		return nil, err
+	}
 	opResp, err := p.kv.Do(ctx, op)
 	if err != nil {
 		return nil, err
@@ -121,7 +133,9 @@ func (p *kvProxy) Txn(ctx context.Context, r *pb.TxnRequest) (*pb.TxnResponse, e
 
 	// txn may claim an outdated key is updated; be safe and invalidate
 	for _, cmp := range r.Compare {
-		p.cache.Invalidate(cmp.Key, cmp.RangeEnd)
+		if cmp != nil {
+			p.cache.Invalidate(cmp.Key, cmp.RangeEnd)
+		}
 	}
 	// update any fetched keys
 	if resp.Succeeded {
@@ -151,26 +165,29 @@ func (p *kvProxy) Compact(ctx context.Context, r *pb.CompactionRequest) (*pb.Com
 	return (*pb.CompactionResponse)(resp), err
 }
 
-func requestOpToOp(union *pb.RequestOp) clientv3.Op {
+func requestOpToOp(union *pb.RequestOp) (clientv3.Op, error) {
+	if union == nil {
+		return clientv3.Op{}, rpctypes.ErrGRPCKeyNotFound
+	}
 	switch tv := union.Request.(type) {
 	case *pb.RequestOp_RequestRange:
 		if tv.RequestRange != nil {
-			return RangeRequestToOp(tv.RequestRange)
+			return RangeRequestToOp(tv.RequestRange), nil
 		}
 	case *pb.RequestOp_RequestPut:
 		if tv.RequestPut != nil {
-			return PutRequestToOp(tv.RequestPut)
+			return PutRequestToOp(tv.RequestPut), nil
 		}
 	case *pb.RequestOp_RequestDeleteRange:
 		if tv.RequestDeleteRange != nil {
-			return DelRequestToOp(tv.RequestDeleteRange)
+			return DelRequestToOp(tv.RequestDeleteRange), nil
 		}
 	case *pb.RequestOp_RequestTxn:
 		if tv.RequestTxn != nil {
-			return TxnRequestToOp(tv.RequestTxn)
+			return txnRequestToOp(tv.RequestTxn)
 		}
 	}
-	panic("unknown request")
+	return clientv3.Op{}, rpctypes.ErrGRPCKeyNotFound
 }
 
 func RangeRequestToOp(r *pb.RangeRequest) clientv3.Op {
@@ -228,6 +245,17 @@ func DelRequestToOp(r *pb.DeleteRangeRequest) clientv3.Op {
 }
 
 func TxnRequestToOp(r *pb.TxnRequest) clientv3.Op {
+	op, err := txnRequestToOp(r)
+	if err != nil {
+		panic("unknown request")
+	}
+	return op
+}
+
+func txnRequestToOp(r *pb.TxnRequest) (clientv3.Op, error) {
+	if r == nil {
+		return clientv3.Op{}, rpctypes.ErrGRPCKeyNotFound
+	}
 	cmps := make([]clientv3.Cmp, len(r.Compare))
 	thenops := make([]clientv3.Op, len(r.Success))
 	elseops := make([]clientv3.Op, len(r.Failure))
@@ -235,10 +263,18 @@ func TxnRequestToOp(r *pb.TxnRequest) clientv3.Op {
 		cmps[i] = clientv3.FromCompare(r.Compare[i])
 	}
 	for i := range r.Success {
-		thenops[i] = requestOpToOp(r.Success[i])
+		op, err := requestOpToOp(r.Success[i])
+		if err != nil {
+			return clientv3.Op{}, err
+		}
+		thenops[i] = op
 	}
 	for i := range r.Failure {
-		elseops[i] = requestOpToOp(r.Failure[i])
+		op, err := requestOpToOp(r.Failure[i])
+		if err != nil {
+			return clientv3.Op{}, err
+		}
+		elseops[i] = op
 	}
-	return clientv3.OpTxn(cmps, thenops, elseops)
+	return clientv3.OpTxn(cmps, thenops, elseops), nil
 }
