@@ -336,12 +336,10 @@ func (t *batchTxBuffered) Unlock() {
 		// reaches the configured limit(batchLimit) to prevent it from
 		// becoming excessively large.
 		//
-		// We also commit immediately if a delete was made on a safe-range
-		// bucket (pendingDeleteOperations), because range scans over such
-		// buckets merge the read buffer with bolt and cannot hide a deleted
-		// key that is still committed in bolt. Deletes on other buckets are
-		// buffered as tombstones in the read buffer (see UnsafeDelete), just
-		// like puts, so reads observe them before the commit lands.
+		// A delete on a safe-range bucket forces a commit (pendingDeleteOperations):
+		// range scans merge the read buffer with bolt and cannot hide a deleted
+		// key in bolt's current tx. Deletes on other buckets are buffered as
+		// tombstones, like puts, so reads observe them before the commit lands.
 		//
 		// Please also refer to
 		// https://github.com/etcd-io/etcd/pull/17119#issuecomment-1857547158
@@ -411,15 +409,10 @@ func (t *batchTxBuffered) UnsafeSeqPut(bucket Bucket, key []byte, value []byte) 
 func (t *batchTxBuffered) UnsafeDelete(bucketType Bucket, key []byte) {
 	t.batchTx.UnsafeDelete(bucketType, key)
 	if bucketType.IsSafeRangeBucket() {
-		// Range scans over append-only buckets merge the buffer with bolt
-		// and do not consult per-key tombstones, so keep forcing a commit
-		// for them.
+		// Safe-range deletes still force a commit; see Unlock.
 		t.pendingDeleteOperations++
 		return
 	}
-	// Single-key lookups on other buckets can be shadowed by a buffered
-	// tombstone; delaying the commit lets deletes (e.g. lease revocations
-	// and expiry) batch like puts instead of each forcing an fsync.
 	t.buf.delete(bucketType, key)
 }
 

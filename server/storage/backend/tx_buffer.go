@@ -74,28 +74,30 @@ func (txw *txWriteBuffer) putSeq(bucket Bucket, k, v []byte) {
 }
 
 func (txw *txWriteBuffer) putInternal(bucket Bucket, k, v []byte) {
-	b, ok := txw.buckets[bucket.ID()]
-	if !ok {
-		b = newBucketBuffer()
-		txw.buckets[bucket.ID()] = b
+	if v == nil {
+		// A nil value in the buffer denotes a deletion tombstone.
+		v = []byte{}
 	}
-	b.add(k, v)
+	txw.bucketFor(bucket).add(k, v)
 }
 
-// delete records a buffered deletion as a tombstone so reads through the
-// read buffer observe it until the next commit. Only buckets whose ranges
-// are single-key lookups use tombstones; append-only (safe range) buckets
-// keep forcing a commit (see batchTxBuffered.UnsafeDelete).
-func (txw *txWriteBuffer) delete(bucket Bucket, k []byte) {
-	txw.bucket2seq[bucket.ID()] = false
+func (txw *txWriteBuffer) bucketFor(bucket Bucket) *bucketBuffer {
 	b, ok := txw.buckets[bucket.ID()]
 	if !ok {
 		b = newBucketBuffer()
 		txw.buckets[bucket.ID()] = b
 	}
+	return b
+}
+
+// delete records a buffered deletion as a tombstone in the read buffer.
+func (txw *txWriteBuffer) delete(bucket Bucket, k []byte) {
+	txw.bucket2seq[bucket.ID()] = false
 	// Copy the key: callers such as TrimMembershipFromBackend pass keys owned
 	// by a bolt cursor, while the tombstone lives until the next writeback.
-	b.addDeleted(append([]byte(nil), k...))
+	b := txw.bucketFor(bucket)
+	b.add(append([]byte(nil), k...), nil)
+	b.deleted = true
 }
 
 func (txw *txWriteBuffer) reset() {
@@ -123,8 +125,7 @@ func (txw *txWriteBuffer) writeback(txr *txReadBuffer) {
 		}
 		if seq, ok := txw.bucket2seq[k]; ok && !seq && wb.used > 1 {
 			if wb.deleted {
-				// Stable-sort and keep the newest write per key so a
-				// buffered delete and a put of the same key keep their order.
+				// Stable dedupe keeps the newest write when a key has both a delete and a put.
 				wb.dedupe()
 			} else {
 				// assume no duplicate keys
@@ -194,10 +195,6 @@ type kv struct {
 	val []byte
 }
 
-// emptyValue is stored for puts with a nil value, so that a nil val in the
-// buffer always denotes a deletion tombstone.
-var emptyValue = []byte{}
-
 // bucketBuffer buffers key-value pairs that are pending commit.
 type bucketBuffer struct {
 	buf []kv
@@ -220,7 +217,6 @@ func (bb *bucketBuffer) Range(key, endKey []byte, limit int64) (keys [][]byte, v
 	if len(endKey) == 0 {
 		if bytes.Equal(key, bb.buf[idx].key) {
 			if bb.buf[idx].val == nil {
-				// Buffered deletion tombstone.
 				return nil, nil, true
 			}
 			keys = append(keys, bb.buf[idx].key)
@@ -236,7 +232,6 @@ func (bb *bucketBuffer) Range(key, endKey []byte, limit int64) (keys [][]byte, v
 			break
 		}
 		if bb.buf[i].val == nil {
-			// Buffered deletion tombstone.
 			continue
 		}
 		keys = append(keys, bb.buf[i].key)
@@ -248,7 +243,6 @@ func (bb *bucketBuffer) Range(key, endKey []byte, limit int64) (keys [][]byte, v
 func (bb *bucketBuffer) ForEach(visitor func(k, v []byte) error) error {
 	for i := 0; i < bb.used; i++ {
 		if bb.buf[i].val == nil {
-			// Buffered deletion tombstone.
 			continue
 		}
 		if err := visitor(bb.buf[i].key, bb.buf[i].val); err != nil {
@@ -268,18 +262,6 @@ func (bb *bucketBuffer) ForEachKey(visitor func(k []byte) error) error {
 }
 
 func (bb *bucketBuffer) add(k, v []byte) {
-	if v == nil {
-		v = emptyValue
-	}
-	bb.addKV(k, v)
-}
-
-func (bb *bucketBuffer) addDeleted(k []byte) {
-	bb.addKV(k, nil)
-	bb.deleted = true
-}
-
-func (bb *bucketBuffer) addKV(k, v []byte) {
 	bb.buf[bb.used].key, bb.buf[bb.used].val = k, v
 	bb.used++
 	if bb.used == len(bb.buf) {
@@ -292,7 +274,7 @@ func (bb *bucketBuffer) addKV(k, v []byte) {
 // merge merges data from bbsrc into bb.
 func (bb *bucketBuffer) merge(bbsrc *bucketBuffer) {
 	for i := 0; i < bbsrc.used; i++ {
-		bb.addKV(bbsrc.buf[i].key, bbsrc.buf[i].val)
+		bb.add(bbsrc.buf[i].key, bbsrc.buf[i].val)
 	}
 	bb.deleted = bb.deleted || bbsrc.deleted
 	if bb.used == bbsrc.used {

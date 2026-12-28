@@ -123,20 +123,14 @@ func (baseReadTx *baseReadTx) UnsafeRange(bucketType Bucket, key, endKey []byte,
 
 	k2, v2 := unsafeRange(c, key, endKey, limit-int64(len(keys)))
 	if len(endKey) > 0 && !bucketType.IsSafeRangeBucket() {
-		k2, v2 = skipBufferedDeletes(c, bucketType, endKey, limit-int64(len(keys)), k2, v2, &baseReadTx.buf)
+		// Non-safe-range range reads have limit 1; skip bolt keys shadowed
+		// by buffered tombstones.
+		for len(k2) > 0 && baseReadTx.buf.isDeleted(bucketType, k2[0]) {
+			next := append(append([]byte(nil), k2[0]...), 0)
+			k2, v2 = unsafeRange(c, next, endKey, 1)
+		}
 	}
 	return append(k2, keys...), append(v2, vals...)
-}
-
-// skipBufferedDeletes advances past bolt keys shadowed by buffered deletion
-// tombstones. Buffered tombstones only exist on non-safe-range buckets, whose
-// range reads have limit 1, so at most one key is fetched at a time.
-func skipBufferedDeletes(c *bolt.Cursor, bucketType Bucket, endKey []byte, limit int64, keys, vals [][]byte, buf *txReadBuffer) ([][]byte, [][]byte) {
-	for len(keys) > 0 && buf.isDeleted(bucketType, keys[0]) {
-		key := append(append([]byte(nil), keys[0]...), 0)
-		keys, vals = unsafeRange(c, key, endKey, limit)
-	}
-	return keys, vals
 }
 
 type readTx struct {
