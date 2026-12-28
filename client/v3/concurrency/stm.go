@@ -330,8 +330,21 @@ func (s *stmSerializable) Get(keys ...string) string {
 }
 
 func (s *stmSerializable) Rev(key string) int64 {
+	firstRead := len(s.rset) == 0
 	s.Get(key)
-	return s.stm.Rev(key)
+	rev := s.stm.Rev(key)
+	if firstRead && len(s.getOpts) == 0 {
+		// The key was pending in the write set, so Get answered locally and
+		// the read above was the attempt's first server read. Pin the
+		// snapshot revision so the rest of the attempt reads one revision.
+		if resp, ok := s.rset[key]; ok {
+			s.getOpts = []v3.OpOption{
+				v3.WithRev(resp.Header.Revision),
+				v3.WithSerializable(),
+			}
+		}
+	}
+	return rev
 }
 
 func (s *stmSerializable) gets() ([]string, []v3.Op) {
