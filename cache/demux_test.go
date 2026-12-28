@@ -346,6 +346,23 @@ func TestWatcherCompactResponseHasHeader(t *testing.T) {
 	require.Equal(t, int64(7), w.cancelResp.CompactRevision)
 }
 
+func TestCompactedWatcherReportsOldestAvailableRev(t *testing.T) {
+	d := newDemux(2, 10*time.Millisecond)
+	d.Init(1)
+	require.NoError(t, d.Broadcast(respWithEventRevs(1, 2, 3, 4)))
+
+	w := newWatcher(10, nil)
+	d.Register(w, 1)
+	d.resyncLaggingWatchers()
+
+	_, ok := <-w.respCh
+	require.False(t, ok)
+	require.NotNil(t, w.cancelResp)
+	require.True(t, w.cancelResp.Canceled)
+	require.Equal(t, int64(3), w.cancelResp.CompactRevision)
+	require.NotNil(t, w.cancelResp.Header)
+}
+
 func TestBroadcastProgress(t *testing.T) {
 	t.Run("sends progress to active watchers", func(t *testing.T) {
 		d := newDemux(16, 10*time.Millisecond)
