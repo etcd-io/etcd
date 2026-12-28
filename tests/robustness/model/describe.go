@@ -16,6 +16,7 @@ package model
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"go.etcd.io/etcd/client/pkg/v3/types"
@@ -129,6 +130,28 @@ func describeEtcdState(state EtcdState) string {
 	}
 
 	return strings.Join(descHTML, "")
+}
+
+func describeNonDeterministicStates(states []nonDeterministicState) string {
+	slices.SortFunc(states, compareNonDeterministicStates)
+	desc := make([]string, 0, min(len(states), 4))
+	for i, s := range states {
+		// Describe just 3 first states before truncating
+		if i >= 3 {
+			desc = append(desc, "...truncated...")
+			break
+		}
+		line := describeEtcdState(s.state)
+		if len(s.pending) > 0 {
+			pendDesc := make([]string, len(s.pending))
+			for j, req := range s.pending {
+				pendDesc[j] = describeEtcdRequest(req)
+			}
+			line += fmt.Sprintf("<p style=\"margin: 0.25em 0;\">pending: [%s]</p>", strings.Join(pendDesc, ", "))
+		}
+		desc = append(desc, line)
+	}
+	return strings.Join(desc, "\n")
 }
 
 func describeGuaranteedTxn(txn *TxnRequest) string {

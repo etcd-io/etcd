@@ -115,7 +115,7 @@ func TestPatchHistory(t *testing.T) {
 			},
 			watchOperations: watchResponse(3, putEvent("key", "value", 2), putEvent("key", "value", 3)),
 			expectedRemainingOperations: []porcupine.Operation{
-				{Return: infinite, Output: model.MaybeEtcdResponse{Error: "failed"}},
+				{Return: 2, Output: model.MaybeEtcdResponse{Error: "failed"}},
 				{Return: 4, Output: txnResponse(0, model.EtcdOperationResult{})},
 			},
 		},
@@ -197,7 +197,7 @@ func TestPatchHistory(t *testing.T) {
 			},
 			watchOperations: watchResponse(3, putEvent("key", "value", 2), putEvent("key", "value", 3)),
 			expectedRemainingOperations: []porcupine.Operation{
-				{Return: infinite, Output: model.MaybeEtcdResponse{Error: "failed"}},
+				{Return: 2, Output: model.MaybeEtcdResponse{Error: "failed"}},
 				{Return: 4, Output: txnResponse(0, model.EtcdOperationResult{})},
 			},
 		},
@@ -284,7 +284,7 @@ func TestPatchHistory(t *testing.T) {
 				deleteRequest("key"),
 			},
 			expectedRemainingOperations: []porcupine.Operation{
-				{Return: infinite, Output: model.MaybeEtcdResponse{Error: "failed"}},
+				{Return: 200, Output: model.MaybeEtcdResponse{Error: "failed"}},
 				{Return: 400, Output: txnResponse(0, model.EtcdOperationResult{})},
 				{Return: 600, Output: txnResponse(0, model.EtcdOperationResult{})},
 			},
@@ -407,7 +407,7 @@ func TestPatchHistory(t *testing.T) {
 			},
 			expectedRemainingOperations: []porcupine.Operation{
 				{Return: 200, Output: txnResponse(0, model.EtcdOperationResult{})},
-				{Return: infinite, Output: model.MaybeEtcdResponse{Error: "failed"}},
+				{Return: 400, Output: model.MaybeEtcdResponse{Error: "failed"}},
 				{Return: 600, Output: txnResponse(0, model.EtcdOperationResult{})},
 			},
 		},
@@ -477,7 +477,7 @@ func TestPatchHistory(t *testing.T) {
 			},
 			watchOperations: watchResponse(250, deleteEvent("key", 2)),
 			expectedRemainingOperations: []porcupine.Operation{
-				{Return: infinite, Output: model.MaybeEtcdResponse{Error: "failed"}},
+				{Return: 200, Output: model.MaybeEtcdResponse{Error: "failed"}},
 				{Return: 400, Output: txnResponse(0, model.EtcdOperationResult{})},
 				{Return: 600, Output: txnResponse(0, model.EtcdOperationResult{})},
 			},
@@ -556,7 +556,7 @@ func TestPatchHistory(t *testing.T) {
 				putRequest("key", "value"),
 			},
 			expectedRemainingOperations: []porcupine.Operation{
-				{Return: infinite, Output: model.MaybeEtcdResponse{Error: "failed"}},
+				{Return: 200, Output: model.MaybeEtcdResponse{Error: "failed"}},
 				{Return: 400, Output: model.MaybeEtcdResponse{EtcdResponse: model.EtcdResponse{Revision: -1, Compact: &model.CompactResponse{}}}},
 				{Return: 600, Output: txnResponse(0, model.EtcdOperationResult{})},
 			},

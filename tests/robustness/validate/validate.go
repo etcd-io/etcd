@@ -17,7 +17,6 @@ package validate
 import (
 	"errors"
 	"fmt"
-	"math"
 	"time"
 
 	"github.com/anishathalye/porcupine"
@@ -35,9 +34,8 @@ func ValidateAndReturnVisualize(lg *zap.Logger, cfg Config, reports []report.Cli
 		return result
 	}
 	linearizableOperations, serializableOperations, operationsForVisualization := prepareAndCategorizeOperations(reports)
-	// We are passing in the original reports and linearizableOperations with modified return time.
-	// The reason is that linearizableOperations are those dedicated for linearization, which requires them to have returnTime set to infinity as required by pourcupine.
-	// As for the report, the original report is used so the consumer doesn't need to track what patching was done or not.
+	// Pass both linearizableOperations and the original reports so patching can inspect full history
+	// without mutating the caller's reports.
 	if len(persistedRequests) != 0 {
 		linearizableOperations = patchLinearizableOperations(linearizableOperations, reports, persistedRequests)
 	}
@@ -76,11 +74,8 @@ func prepareAndCategorizeOperations(reports []report.ClientReport) (linearizable
 				forVisualization = append(forVisualization, op)
 				continue
 			}
-			// For linearization, we set the return time of failed requests to MaxInt64.
-			// Failed requests can still be persisted, however we don't know when the request has taken effect.
-			if response.Error != "" {
-				op.Return = math.MaxInt64
-			}
+			// Unpatched failed requests keep their original return time because NonDeterministicModel
+			// lazily tracks late effects via pending writes rather than stretching Return to MaxInt64.
 			linearizable = append(linearizable, op)
 		}
 	}
