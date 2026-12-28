@@ -1544,6 +1544,7 @@ func TestCacheUnsupportedGetOptions(t *testing.T) {
 		opts []clientv3.OpOption
 	}{
 		{"WithCountOnly", []clientv3.OpOption{clientv3.WithCountOnly()}},
+		{"WithKeysOnly", []clientv3.OpOption{clientv3.WithKeysOnly()}},
 		{"WithLimit", []clientv3.OpOption{clientv3.WithLimit(1)}},
 		{"WithSort", []clientv3.OpOption{clientv3.WithSort(clientv3.SortByKey, clientv3.SortAscend)}},
 		{"WithPrevKV", []clientv3.OpOption{clientv3.WithPrevKV()}},

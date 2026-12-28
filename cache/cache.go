@@ -449,6 +449,8 @@ func (c *Cache) validateGet(key string, op clientv3.Op) (KeyPredicate, error) {
 	switch {
 	case op.IsCountOnly():
 		return nil, fmt.Errorf("%w: CountOnly not supported", ErrUnsupportedRequest)
+	case op.IsKeysOnly():
+		return nil, fmt.Errorf("%w: KeysOnly not supported", ErrUnsupportedRequest)
 	case op.IsPrevKV():
 		return nil, fmt.Errorf("%w: PrevKV not supported", ErrUnsupportedRequest)
 	case op.IsSortSet():
