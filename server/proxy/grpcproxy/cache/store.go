@@ -52,6 +52,20 @@ func keyFunc(req *pb.RangeRequest) string {
 	return string(b)
 }
 
+// rangeInterval returns the interval of the key space covered by a range
+// request. A range end of a single zero byte means "key and everything after
+// it"; StringAffineComparable sorts the empty string above every other string,
+// so the empty string represents that open end.
+func rangeInterval(key, end []byte) adt.Interval {
+	if len(end) == 0 {
+		return adt.NewStringAffinePoint(string(key))
+	}
+	if len(end) == 1 && end[0] == 0 {
+		return adt.NewStringAffineInterval(string(key), "")
+	}
+	return adt.NewStringAffineInterval(string(key), string(end))
+}
+
 func NewCache(maxCacheEntries int) Cache {
 	return &cache{
 		lru:          lru.New(maxCacheEntries),
@@ -89,17 +103,8 @@ func (c *cache) Add(req *pb.RangeRequest, resp *pb.RangeResponse) {
 		return
 	}
 
-	var (
-		iv  *adt.IntervalValue
-		ivl adt.Interval
-	)
-	if len(req.RangeEnd) != 0 {
-		ivl = adt.NewStringAffineInterval(string(req.Key), string(req.RangeEnd))
-	} else {
-		ivl = adt.NewStringAffinePoint(string(req.Key))
-	}
-
-	iv = c.cachedRanges.Find(ivl)
+	ivl := rangeInterval(req.Key, req.RangeEnd)
+	iv := c.cachedRanges.Find(ivl)
 
 	if iv == nil {
 		val := map[string]struct{}{key: {}}
@@ -135,17 +140,8 @@ func (c *cache) Invalidate(key, endkey []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	var (
-		ivs []*adt.IntervalValue
-		ivl adt.Interval
-	)
-	if len(endkey) == 0 {
-		ivl = adt.NewStringAffinePoint(string(key))
-	} else {
-		ivl = adt.NewStringAffineInterval(string(key), string(endkey))
-	}
-
-	ivs = c.cachedRanges.Stab(ivl)
+	ivl := rangeInterval(key, endkey)
+	ivs := c.cachedRanges.Stab(ivl)
 	for _, iv := range ivs {
 		keys := iv.Val.(map[string]struct{})
 		for key := range keys {
