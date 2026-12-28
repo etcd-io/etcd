@@ -46,6 +46,11 @@ type perfdashFormattedReport struct {
 }
 
 func (r *report) writePerfDashReport(benchmarkOp string) {
+	// Percentiles of an empty sample are 0, which would be reported as 0 ms latency.
+	if len(r.stats.Lats) == 0 {
+		fmt.Println("No successful requests, skipping the JSON perf report")
+		return
+	}
 	pcls, data := Percentiles(r.stats.Lats)
 	pclsData := make(map[float64]float64)
 	for i := 0; i < len(pcls); i++ {
