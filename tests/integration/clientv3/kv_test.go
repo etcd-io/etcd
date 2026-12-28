@@ -397,6 +397,31 @@ func TestKVCompact(t *testing.T) {
 	}
 }
 
+func TestKVGetStreamCancel(t *testing.T) {
+	if integration.ThroughProxy {
+		t.Skip("RangeStream is not supported by the KV client adapter")
+	}
+	integration.BeforeTest(t)
+
+	clus := integration.NewCluster(t, &integration.ClusterConfig{Size: 1})
+	defer clus.Terminate(t)
+	kv := clus.RandClient()
+
+	// Write more keys than the server's initialStreamChunkLimit, so that the
+	// range needs more than one reply.
+	for i := range 100 {
+		_, err := kv.Put(t.Context(), fmt.Sprintf("foo%d", i), "bar")
+		require.NoError(t, err)
+	}
+
+	// Leave the channel full. BeforeTest checks for leaked goroutines.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stream, err := kv.GetStream(ctx, "foo", clientv3.WithPrefix())
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return len(stream) == 1 }, 5*time.Second, 10*time.Millisecond)
+}
+
 // TestKVGetStreamCompactedError ensures GetStream surfaces the typed
 // rpctypes.ErrCompacted error from the server (matching Get's behavior),
 // rather than the raw gRPC status.

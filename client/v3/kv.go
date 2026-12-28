@@ -15,6 +15,7 @@
 package clientv3
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -59,6 +60,8 @@ type KV interface {
 	// When passed WithRev(rev) with rev > 0, retrieves keys at the given revision;
 	// if the required revision is compacted, the request will fail with ErrCompacted .
 	// When passed WithLimit(limit), the number of returned keys is bounded by limit.
+	// Drain the stream or cancel ctx to release the sender. On cancellation,
+	// the terminal error may replace an unread chunk.
 	GetStream(ctx context.Context, key string, opts ...OpOption) (GetStreamChan, error)
 
 	// Delete deletes a key, or optionally using WithRange(end), [key, end).
@@ -177,13 +180,31 @@ func (kv *kv) GetStream(ctx context.Context, key string, opts ...OpOption) (GetS
 		defer close(respCh)
 		for {
 			resp, err := c.Recv()
-			if err != nil {
-				if !errors.Is(err, io.EOF) {
-					respCh <- RangeStreamResponse{closeErr: ContextError(ctx, err)}
+			var r RangeStreamResponse
+			switch {
+			case err == nil:
+				r.RangeResponse = resp.RangeResponse
+			case errors.Is(err, io.EOF):
+				return
+			default:
+				r.closeErr = ContextError(ctx, err)
+			}
+
+			select {
+			case respCh <- r:
+				if err != nil {
+					return
 				}
+			case <-ctx.Done():
+				// Only this goroutine sends. Free the slot if still full so
+				// a partial response cannot look like a successful stream.
+				select {
+				case <-respCh:
+				default:
+				}
+				respCh <- RangeStreamResponse{closeErr: cmp.Or(r.closeErr, ctx.Err())}
 				return
 			}
-			respCh <- RangeStreamResponse{RangeResponse: resp.RangeResponse}
 		}
 	}()
 	return respCh, nil
