@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
 	"google.golang.org/protobuf/testing/protocmp"
 
@@ -444,32 +445,26 @@ func TestWatcherRequestProgressAll(t *testing.T) {
 	testValue := []byte("bar")
 	s.Put(testKey, testValue, lease.NoLease)
 
-	// Create watch stream with watcher. We will not actually get
-	// any notifications on it specifically, but there needs to be
-	// at least one Watch for progress notifications to get
-	// generated.
 	w := s.NewWatchStream()
-	w.Watch(t.Context(), 0, notTestKey, nil, 1)
-
-	w.RequestProgressAll()
-	select {
-	case resp := <-w.Chan():
-		t.Fatalf("unexpected %+v", resp)
-	default:
-	}
+	defer w.Close()
+	require.Falsef(t, w.RequestProgressAll(), "no watchers")
+	_, err := w.Watch(t.Context(), 0, notTestKey, nil, 1)
+	require.NoError(t, err)
+	require.Falsef(t, w.RequestProgressAll(), "unsynced watcher")
+	require.Empty(t, w.Chan())
 
 	s.syncWatchers()
-
-	w.RequestProgressAll()
-	wrs := WatchResponse{WatchID: clientv3.InvalidWatchID, Revision: 2}
-	select {
-	case resp := <-w.Chan():
-		if !reflect.DeepEqual(resp, wrs) {
-			t.Fatalf("got %+v, expect %+v", resp, wrs)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("failed to receive progress")
+	for range cap(w.Chan()) {
+		require.True(t, w.RequestProgressAll())
 	}
+	require.Falsef(t, w.RequestProgressAll(), "full channel")
+	require.Len(t, w.Chan(), cap(w.Chan()))
+	resp := <-w.Chan()
+	require.Equal(t, WatchID(clientv3.InvalidWatchID), resp.WatchID)
+	require.True(t, resp.ProgressAll)
+	require.Equal(t, int64(2), resp.Revision)
+	require.Empty(t, resp.Events)
+	require.Zero(t, resp.CompactRevision)
 }
 
 func TestWatcherWatchWithFilter(t *testing.T) {

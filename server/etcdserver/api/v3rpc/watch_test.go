@@ -17,12 +17,23 @@ package v3rpc
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"io"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
+	"testing/synctest"
+
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zaptest"
 
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
+	"go.etcd.io/etcd/server/v3/etcdserver"
+	"go.etcd.io/etcd/server/v3/lease"
+	betesting "go.etcd.io/etcd/server/v3/storage/backend/testing"
+	"go.etcd.io/etcd/server/v3/storage/mvcc"
 )
 
 func TestSendFragment(t *testing.T) {
@@ -114,4 +125,215 @@ func createResponse(dataSize, events int) (resp *pb.WatchResponse) {
 		}
 	}
 	return resp
+}
+
+// Hold MVCC responses so the test can let either queue run ahead.
+type progressStream struct {
+	pb.Watch_WatchServer
+	mvcc.WatchStream
+	events   chan mvcc.WatchResponse
+	requests []*pb.WatchRequest
+	sent     []*pb.WatchResponse
+}
+
+func (s *progressStream) Chan() <-chan mvcc.WatchResponse { return s.events }
+
+func (s *progressStream) Recv() (*pb.WatchRequest, error) {
+	if len(s.requests) == 0 {
+		return nil, io.EOF
+	}
+	req := s.requests[0]
+	s.requests = s.requests[1:]
+	return req, nil
+}
+
+func (s *progressStream) Send(resp *pb.WatchResponse) error {
+	s.sent = append(s.sent, resp)
+	return nil
+}
+
+func (s *progressStream) sentKinds() []string {
+	kinds := make([]string, 0, len(s.sent))
+	for _, resp := range s.sent {
+		switch {
+		case resp.Created:
+			kinds = append(kinds, fmt.Sprintf("created %d", resp.WatchId))
+		case resp.Canceled:
+			kinds = append(kinds, fmt.Sprintf("canceled %d", resp.WatchId))
+		case len(resp.Events) > 0:
+			kinds = append(kinds, fmt.Sprintf("events %d", resp.WatchId))
+		default:
+			kinds = append(kinds, fmt.Sprintf("progress %d at %d", resp.WatchId, resp.Header.Revision))
+		}
+	}
+	return kinds
+}
+
+func TestWatchProgressOrder(t *testing.T) {
+	progress := &pb.WatchRequest{
+		RequestUnion: &pb.WatchRequest_ProgressRequest{ProgressRequest: &pb.WatchProgressRequest{}},
+	}
+	for _, scenario := range []string{
+		"events", "control", "repeated events", "repeated control", "rejected", "watch ID -1", "close while full",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			b, _ := betesting.NewDefaultTmpBackend(t)
+			defer betesting.Close(t, b)
+			kv := mvcc.New(zaptest.NewLogger(t), b, &lease.FakeLessor{}, mvcc.StoreConfig{})
+			defer kv.Close()
+			ws := kv.NewWatchStream()
+			defer ws.Close()
+			id := mvcc.WatchID(1)
+			if scenario == "watch ID -1" {
+				id = -1
+			}
+			if scenario != "rejected" {
+				_, err := ws.Watch(t.Context(), id, []byte("k"), nil, 0)
+				require.NoError(t, err)
+				kv.Put([]byte("k"), []byte("v"), lease.NoLease)
+			}
+			repeated := strings.HasPrefix(scenario, "repeated")
+			if repeated {
+				// The store accepts the second request only if a watch is left after the cancel.
+				_, err := ws.Watch(t.Context(), 3, []byte("k"), nil, 0)
+				require.NoError(t, err)
+			}
+
+			synctest.Test(t, func(t *testing.T) {
+				stream := &progressStream{
+					WatchStream: ws,
+					events:      make(chan mvcc.WatchResponse, 3),
+					requests:    []*pb.WatchRequest{progress},
+				}
+				defer close(stream.events)
+				sws := &serverWatchStream{
+					sg:          &etcdserver.EtcdServer{},
+					gRPCStream:  stream,
+					watchStream: stream,
+					ctrlStream:  make(chan *pb.WatchResponse, ctrlStreamBufLen),
+					closec:      make(chan struct{}),
+				}
+				if scenario == "close while full" {
+					for range cap(sws.ctrlStream) {
+						sws.ctrlStream <- &pb.WatchResponse{Created: true}
+					}
+					done := make(chan error, 1)
+					go func() { done <- sws.recvLoop() }()
+					synctest.Wait()
+					require.Len(t, ws.Chan(), 2)
+					require.Empty(t, done)
+					close(sws.closec)
+					synctest.Wait()
+					// Release a stuck sender if the assertion fails.
+					defer func() { <-sws.ctrlStream }()
+					require.Len(t, done, 1)
+					require.NoError(t, <-done)
+					return
+				}
+				defer close(sws.closec)
+
+				switch scenario {
+				case "rejected":
+					// A request with no watchers must not hold back the next create.
+					require.NoError(t, sws.recvLoop())
+					require.Empty(t, ws.Chan())
+					sws.ctrlStream <- &pb.WatchResponse{Created: true, WatchId: 1}
+					go sws.sendLoop()
+					synctest.Wait()
+					require.Equal(t, []string{"created 1"}, stream.sentKinds())
+
+					// The next accepted request is in order again.
+					_, err := ws.Watch(t.Context(), 1, []byte("k"), nil, 0)
+					require.NoError(t, err)
+					stream.requests = []*pb.WatchRequest{progress}
+					require.NoError(t, sws.recvLoop())
+					require.Len(t, ws.Chan(), 1)
+					sws.ctrlStream <- &pb.WatchResponse{Created: true, WatchId: 2}
+					synctest.Wait()
+					stream.events <- <-ws.Chan()
+					synctest.Wait()
+					require.Equal(t, []string{
+						"created 1",
+						fmt.Sprintf("progress -1 at %d", kv.Rev()),
+						"created 2",
+					}, stream.sentKinds())
+					return
+				case "watch ID -1":
+					// Neither the event nor individual progress has a marker.
+					sws.ctrlStream <- &pb.WatchResponse{Created: true, WatchId: int64(id)}
+					go sws.sendLoop()
+					synctest.Wait()
+					ws.RequestProgress(id)
+					require.Len(t, ws.Chan(), 2)
+					stream.events <- <-ws.Chan()
+					stream.events <- <-ws.Chan()
+					synctest.Wait()
+					require.Len(t, stream.sent, 3)
+					require.True(t, stream.sent[0].Created)
+					require.Equal(t, int64(-1), stream.sent[1].WatchId)
+					require.Len(t, stream.sent[1].Events, 1)
+					require.Equal(t, int64(-1), stream.sent[2].WatchId)
+					require.Empty(t, stream.sent[2].Events)
+					require.Equal(t, kv.Rev(), stream.sent[2].Header.Revision)
+
+					require.NoError(t, sws.recvLoop())
+					require.Len(t, ws.Chan(), 1)
+					stream.events <- <-ws.Chan()
+					synctest.Wait()
+					require.Len(t, stream.sent, 4)
+					require.Equal(t, int64(-1), stream.sent[3].WatchId)
+					require.Empty(t, stream.sent[3].Events)
+					require.Equal(t, kv.Rev(), stream.sent[3].Header.Revision)
+					return
+				}
+
+				// The progress request covers watch 1 and its event, but not watch 2.
+				progressReply := fmt.Sprintf("progress -1 at %d", kv.Rev())
+				want := []string{"created 1", "events 1", progressReply, "created 2"}
+				queued := 2
+				sws.ctrlStream <- &pb.WatchResponse{WatchId: 1, Created: true}
+				if repeated {
+					// Each reply pairs with its own marker, so the cancel stays between
+					// them. A write that no watch gets gives the second reply its own revision.
+					stream.requests = append(stream.requests, &pb.WatchRequest{
+						RequestUnion: &pb.WatchRequest_CancelRequest{CancelRequest: &pb.WatchCancelRequest{WatchId: 3}},
+					})
+					require.NoError(t, sws.recvLoop())
+					kv.Put([]byte("other"), []byte("v"), lease.NoLease)
+					stream.requests = []*pb.WatchRequest{progress}
+					want = []string{
+						"created 1", "events 1", progressReply, "canceled 3",
+						fmt.Sprintf("progress -1 at %d", kv.Rev()), "created 2",
+					}
+					queued = 3
+				}
+				require.NoError(t, sws.recvLoop())
+				sws.ctrlStream <- &pb.WatchResponse{WatchId: 2, Created: true}
+				require.Len(t, ws.Chan(), queued)
+
+				// Hold one queue until the sender is blocked waiting for it.
+				release := func() {
+					for len(ws.Chan()) > 0 {
+						stream.events <- <-ws.Chan()
+					}
+				}
+				if strings.HasSuffix(scenario, "events") {
+					release()
+					ctrl := sws.ctrlStream
+					sws.ctrlStream = make(chan *pb.WatchResponse, ctrlStreamBufLen)
+					release = func() {
+						for len(ctrl) > 0 {
+							sws.ctrlStream <- <-ctrl
+						}
+					}
+				}
+				go sws.sendLoop()
+				synctest.Wait()
+				release()
+				synctest.Wait()
+
+				require.Equal(t, want, stream.sentKinds())
+			})
+		})
+	}
 }

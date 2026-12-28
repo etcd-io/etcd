@@ -22,6 +22,9 @@ import (
 	"reflect"
 	"sort"
 	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -646,6 +649,86 @@ func TestWatchRequestProgress(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestWatchRequestProgressThenWatch checks that a progress notification for a
+// request sent before a watch was created does not reach that watch ahead of
+// its events. The client resumes a watch after the revision of its last
+// progress notification, so a reconnect at that moment would skip the events.
+func TestWatchRequestProgressThenWatch(t *testing.T) {
+	if integration.ThroughProxy {
+		t.Skipf("grpc-proxy does not support WatchProgress yet")
+	}
+	integration.BeforeTest(t)
+
+	clus := integration.NewCluster(t, &integration.ClusterConfig{Size: 1})
+	defer clus.Terminate(t)
+	cli := clus.Client(0)
+
+	const oldKeys = 20
+	var oldRev int64
+	for i := range oldKeys {
+		resp, err := cli.Put(t.Context(), fmt.Sprintf("old/%02d", i), "v")
+		require.NoError(t, err)
+		if i == 0 {
+			oldRev = resp.Header.Revision
+		}
+	}
+
+	// Watches with a constant flow of events keep the event queue of the
+	// stream busy, so a progress notification can wait there while the reply
+	// to a later create request takes the control queue.
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+	for range 64 {
+		wch := cli.Watch(ctx, "busy/", clientv3.WithPrefix(), clientv3.WithCreatedNotify())
+		resp := <-wch
+		require.NoError(t, resp.Err())
+		require.True(t, resp.Created)
+		wg.Go(func() {
+			for range wch {
+			}
+		})
+	}
+	var writes atomic.Int64
+	wg.Go(func() {
+		val := strings.Repeat("v", 1024)
+		for ctx.Err() == nil {
+			if _, err := cli.Put(ctx, "busy/k", val); err == nil {
+				writes.Add(1)
+			}
+		}
+	})
+
+	for i := range 50 {
+		require.NoError(t, cli.RequestProgress(ctx))
+		wctx, wcancel := context.WithCancel(ctx)
+		wch := cli.Watch(wctx, "old/", clientv3.WithPrefix(), clientv3.WithRev(oldRev))
+		var progressRev int64
+		for events := 0; events < oldKeys; {
+			select {
+			case resp, ok := <-wch:
+				require.Truef(t, ok, "watch %d closed", i)
+				require.NoError(t, resp.Err())
+				if resp.IsProgressNotify() {
+					progressRev = resp.Header.Revision
+				}
+				for _, ev := range resp.Events {
+					require.Greaterf(t, ev.Kv.ModRevision, progressRev,
+						"watch %d got an event after a progress notification for a later revision", i)
+					events++
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("watch %d timed out after %d of %d events", i, events, oldKeys)
+			}
+		}
+		wcancel()
+	}
+	require.Positive(t, writes.Load())
 }
 
 func TestWatchEventType(t *testing.T) {

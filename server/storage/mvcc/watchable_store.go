@@ -507,14 +507,14 @@ func (s *watchableStore) addVictim(victim watcherBatch) {
 func (s *watchableStore) rev() int64 { return s.store.Rev() }
 
 func (s *watchableStore) progress(w *watcher) {
-	s.progressIfSync(map[WatchID]*watcher{w.id: w}, w.id)
+	s.progressIfSync(map[WatchID]*watcher{w.id: w}, WatchResponse{WatchID: w.id})
 }
 
 func (s *watchableStore) progressAll(watchers map[WatchID]*watcher) bool {
-	return s.progressIfSync(watchers, clientv3.InvalidWatchID)
+	return s.progressIfSync(watchers, WatchResponse{WatchID: clientv3.InvalidWatchID, ProgressAll: true})
 }
 
-func (s *watchableStore) progressIfSync(watchers map[WatchID]*watcher, responseWatchID WatchID) bool {
+func (s *watchableStore) progressIfSync(watchers map[WatchID]*watcher, resp WatchResponse) bool {
 	// gofail: var beforeProgressIfSync struct{}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -536,10 +536,10 @@ func (s *watchableStore) progressIfSync(watchers map[WatchID]*watcher, responseW
 	// notification will be broadcasted client-side if required
 	// (see dispatchEvent in client/v3/watch.go)
 	for _, w := range watchers {
-		w.send(WatchResponse{WatchID: responseWatchID, Revision: rev})
-		return true
+		resp.Revision = rev
+		return w.send(resp)
 	}
-	return true
+	return false
 }
 
 type watcher struct {

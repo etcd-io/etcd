@@ -61,11 +61,9 @@ type WatchStream interface {
 	// of the watchers since the watcher is currently synced.
 	RequestProgress(id WatchID)
 
-	// RequestProgressAll requests a progress notification for all
-	// watchers sharing the stream.  If all watchers are synced, a
-	// progress notification with watch ID -1 will be sent to an
-	// arbitrary watcher of this stream, and the function returns
-	// true.
+	// RequestProgressAll returns true if it queued a notification with watch ID -1
+	// for all watchers on the stream. It returns false if there are no watchers,
+	// a watcher is not synced, or the channel is full.
 	RequestProgressAll() bool
 
 	// Cancel cancels a watcher by giving its ID. If watcher does not exist, an error will be
@@ -95,6 +93,10 @@ type WatchResponse struct {
 
 	// CompactRevision is set when the watcher is cancelled due to compaction.
 	CompactRevision int64
+
+	// ProgressAll distinguishes requested stream-wide progress from a
+	// notification for a single watcher whose client-supplied ID is -1.
+	ProgressAll bool
 }
 
 // watchStream contains a collection of watchers that share
