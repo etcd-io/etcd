@@ -46,15 +46,6 @@ initial-advertise-peer-urls: http://localhost:2380
 # The URLs needed to be a comma-separated list.
 advertise-client-urls: http://localhost:2379
 
-# Discovery URL used to bootstrap the cluster.
-discovery:
-
-# Valid values include 'exit', 'proxy'
-discovery-fallback: 'proxy'
-
-# HTTP proxy to use for traffic to discovery service.
-discovery-proxy:
-
 # DNS domain used to bootstrap initial cluster.
 discovery-srv:
 
