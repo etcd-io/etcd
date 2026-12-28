@@ -35,6 +35,58 @@ import (
 	betesting "go.etcd.io/etcd/server/v3/storage/backend/testing"
 )
 
+func TestNextWatcherSyncDelay(t *testing.T) {
+	tests := []struct {
+		name                 string
+		syncDuration         time.Duration
+		lastUnsyncedWatchers int
+		unsyncedWatchers     int
+		expected             time.Duration
+	}{
+		{
+			name:                 "progress with positive sync duration yields time taken",
+			syncDuration:         5 * time.Millisecond,
+			lastUnsyncedWatchers: 10,
+			unsyncedWatchers:     5,
+			expected:             5 * time.Millisecond,
+		},
+		{
+			name:                 "progress with zero sync duration uses resync period",
+			syncDuration:         0,
+			lastUnsyncedWatchers: 10,
+			unsyncedWatchers:     5,
+			expected:             watchResyncPeriod,
+		},
+		{
+			name:                 "progress with negative sync duration uses resync period",
+			syncDuration:         -time.Millisecond,
+			lastUnsyncedWatchers: 10,
+			unsyncedWatchers:     5,
+			expected:             watchResyncPeriod,
+		},
+		{
+			name:                 "no progress uses resync period",
+			syncDuration:         5 * time.Millisecond,
+			lastUnsyncedWatchers: 10,
+			unsyncedWatchers:     10,
+			expected:             watchResyncPeriod,
+		},
+		{
+			name:                 "all watchers synced uses resync period",
+			syncDuration:         5 * time.Millisecond,
+			lastUnsyncedWatchers: 10,
+			unsyncedWatchers:     0,
+			expected:             watchResyncPeriod,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.expected, nextWatcherSyncDelay(tc.syncDuration, tc.lastUnsyncedWatchers, tc.unsyncedWatchers))
+		})
+	}
+}
+
 func TestWatch(t *testing.T) {
 	b, _ := betesting.NewDefaultTmpBackend(t)
 	s := New(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})

@@ -239,12 +239,7 @@ func (s *watchableStore) syncWatchersLoop() {
 		}
 		syncDuration := time.Since(st)
 
-		delayTicker.Reset(watchResyncPeriod)
-		// more work pending?
-		if unsyncedWatchers != 0 && lastUnsyncedWatchers > unsyncedWatchers {
-			// be fair to other store operations by yielding time taken
-			delayTicker.Reset(syncDuration)
-		}
+		delayTicker.Reset(nextWatcherSyncDelay(syncDuration, lastUnsyncedWatchers, unsyncedWatchers))
 
 		select {
 		case <-delayTicker.C:
@@ -252,6 +247,19 @@ func (s *watchableStore) syncWatchersLoop() {
 			return
 		}
 	}
+}
+
+// nextWatcherSyncDelay returns how long to wait before the next sync pass.
+// When progress was made but watchers remain unsynced, it yields the time
+// already taken. time.Since can return zero on platforms with a coarse
+// monotonic clock, so a non-positive duration falls back to watchResyncPeriod
+// to avoid panicking in time.Ticker.Reset.
+func nextWatcherSyncDelay(syncDuration time.Duration, lastUnsyncedWatchers, unsyncedWatchers int) time.Duration {
+	// more work pending?
+	if unsyncedWatchers != 0 && lastUnsyncedWatchers > unsyncedWatchers && syncDuration > 0 {
+		return syncDuration
+	}
+	return watchResyncPeriod
 }
 
 // syncVictimsLoop tries to write precomputed watcher responses to
