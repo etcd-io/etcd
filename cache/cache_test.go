@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/testing/protocmp"
 
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
@@ -419,6 +420,24 @@ func TestCacheInvalidWatchResponseHasHeader(t *testing.T) {
 	}
 	if resp.Header == nil {
 		t.Fatal("expected non-nil response header")
+	}
+}
+
+func TestCacheWatchDuringClose(t *testing.T) {
+	for range 100 {
+		mw := newMockWatcher(1)
+		c, err := New(&clientv3.Client{Watcher: mw, KV: newKVStub()}, "")
+		require.NoError(t, err)
+		mw.triggerCreatedNotify()
+		require.NoError(t, c.WaitReady(t.Context()))
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.Watch(t.Context(), "", clientv3.WithPrefix())
+		}()
+		c.Close()
+		<-done
 	}
 }
 

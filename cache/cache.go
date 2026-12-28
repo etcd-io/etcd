@@ -49,6 +49,7 @@ type Cache struct {
 	store             *store // last‑observed snapshot
 	ready             *ready
 	stop              context.CancelFunc
+	waitGroupMu       sync.RWMutex // blocks waitGroup.Add in Watch while Close stops the cache
 	waitGroup         sync.WaitGroup
 	internalCtx       context.Context
 	progressRequestor progressRequestor
@@ -135,10 +136,17 @@ func (c *Cache) Watch(ctx context.Context, key string, opts ...clientv3.OpOption
 		return ch
 	}
 
+	c.waitGroupMu.RLock()
+	defer c.waitGroupMu.RUnlock()
+	responseChan := make(chan clientv3.WatchResponse)
+	if c.internalCtx.Err() != nil {
+		close(responseChan)
+		return responseChan
+	}
+
 	w := newWatcher(c.cfg.PerWatcherBufferSize, pred)
 	c.demux.Register(w, startRev)
 
-	responseChan := make(chan clientv3.WatchResponse)
 	c.waitGroup.Add(1)
 	go func() {
 		defer c.waitGroup.Done()
@@ -305,7 +313,9 @@ func (c *Cache) waitTillRevision(ctx context.Context, rev int64) error {
 
 // Close cancels the private context and blocks until all goroutines return.
 func (c *Cache) Close() {
+	c.waitGroupMu.Lock()
 	c.stop()
+	c.waitGroupMu.Unlock()
 	c.waitGroup.Wait()
 }
 
