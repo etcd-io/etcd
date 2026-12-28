@@ -29,6 +29,7 @@ import (
 	"go.etcd.io/etcd/client/pkg/v3/types"
 	"go.etcd.io/etcd/pkg/v3/osutil"
 	"go.etcd.io/etcd/server/v3/embed"
+	"go.etcd.io/etcd/server/v3/etcdserver/api/v3discovery"
 	"go.etcd.io/etcd/server/v3/etcdserver/errors"
 )
 
@@ -130,13 +131,7 @@ func startEtcdOrProxyV2(args []string) {
 	if err != nil {
 		var derr *errors.DiscoveryError
 		if errorspkg.As(err, &derr) {
-			lg.Warn(
-				"failed to bootstrap; discovery token was already used",
-				zap.String("discovery-token", cfg.ec.DiscoveryCfg.Token),
-				zap.Strings("discovery-endpoints", cfg.ec.DiscoveryCfg.Endpoints),
-				zap.Error(err),
-			)
-			lg.Warn("do not reuse discovery token; generate a new one to bootstrap a cluster")
+			warnDiscoveryFailure(lg, cfg.ec.DiscoveryCfg.Token, cfg.ec.DiscoveryCfg.Endpoints, derr, err)
 
 			os.Exit(1)
 		}
@@ -174,6 +169,20 @@ func startEtcdOrProxyV2(args []string) {
 	}
 
 	osutil.Exit(0)
+}
+
+func warnDiscoveryFailure(lg *zap.Logger, token string, endpoints []string, derr *errors.DiscoveryError, err error) {
+	fields := []zap.Field{
+		zap.String("discovery-token", token),
+		zap.Strings("discovery-endpoints", endpoints),
+		zap.Error(err),
+	}
+	if errorspkg.Is(derr.Err, v3discovery.ErrFullCluster) {
+		lg.Warn("failed to bootstrap; discovery token was already used", fields...)
+		lg.Warn("do not reuse discovery token; generate a new one to bootstrap a cluster")
+	} else {
+		lg.Warn("failed to bootstrap", fields...)
+	}
 }
 
 // startEtcd runs StartEtcd in addition to hooks needed for standalone etcd.
