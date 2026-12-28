@@ -53,7 +53,7 @@ type baseReadTx struct {
 
 func (baseReadTx *baseReadTx) UnsafeForEach(bucket Bucket, visitor func(k, v []byte) error) error {
 	dups := make(map[string]struct{})
-	getDups := func(k, v []byte) error {
+	getDups := func(k []byte) error {
 		dups[string(k)] = struct{}{}
 		return nil
 	}
@@ -63,7 +63,7 @@ func (baseReadTx *baseReadTx) UnsafeForEach(bucket Bucket, visitor func(k, v []b
 		}
 		return visitor(k, v)
 	}
-	if err := baseReadTx.buf.ForEach(bucket, getDups); err != nil {
+	if err := baseReadTx.buf.ForEachKey(bucket, getDups); err != nil {
 		return err
 	}
 	baseReadTx.txMu.Lock()
@@ -86,7 +86,11 @@ func (baseReadTx *baseReadTx) UnsafeRange(bucketType Bucket, key, endKey []byte,
 	if limit > 1 && !bucketType.IsSafeRangeBucket() {
 		panic("do not use unsafeRange on non-keys bucket")
 	}
-	keys, vals := baseReadTx.buf.Range(bucketType, key, endKey, limit)
+	keys, vals, deleted := baseReadTx.buf.Range(bucketType, key, endKey, limit)
+	if deleted {
+		// A buffered tombstone shadows any committed value in bolt for this key.
+		return nil, nil
+	}
 	if int64(len(keys)) == limit {
 		return keys, vals
 	}
@@ -118,6 +122,14 @@ func (baseReadTx *baseReadTx) UnsafeRange(bucketType Bucket, key, endKey []byte,
 	baseReadTx.txMu.Unlock()
 
 	k2, v2 := unsafeRange(c, key, endKey, limit-int64(len(keys)))
+	if len(endKey) > 0 && !bucketType.IsSafeRangeBucket() {
+		// Non-safe-range range reads have limit 1; skip bolt keys shadowed
+		// by buffered tombstones.
+		for len(k2) > 0 && baseReadTx.buf.isDeleted(bucketType, k2[0]) {
+			next := append(append([]byte(nil), k2[0]...), 0)
+			k2, v2 = unsafeRange(c, next, endKey, 1)
+		}
+	}
 	return append(k2, keys...), append(v2, vals...)
 }
 

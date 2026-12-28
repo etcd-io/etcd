@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/stretchr/testify/require"
 
 	bolt "go.etcd.io/bbolt"
 	"go.etcd.io/etcd/server/v3/storage/backend"
@@ -389,6 +390,226 @@ func checkUnsafeForEach(t *testing.T, tx backend.UnsafeReader, expectedKeys, exp
 	if diff := cmp.Diff(vs, expectedValues); diff != "" {
 		t.Errorf("values on transaction doesn't match expected, diff: %s", diff)
 	}
+}
+
+func TestBufferedDeleteVisibility(t *testing.T) {
+	b, _ := betesting.NewTmpBackend(t, time.Hour, 10000)
+	defer betesting.Close(t, b)
+
+	tx := b.BatchTx()
+	tx.Lock()
+	tx.UnsafeCreateBucket(schema.Test)
+	tx.UnsafePut(schema.Test, []byte("foo"), []byte("bar"))
+	tx.UnsafePut(schema.Test, []byte("foo1"), []byte("bar1"))
+	tx.Unlock()
+	tx.Commit()
+
+	tx.Lock()
+	tx.UnsafeDelete(schema.Test, []byte("foo"))
+	tx.Unlock()
+
+	checkRangeResponseMatch(t, b.BatchTx(), b.ReadTx(), schema.Test, []byte("foo"), nil, 0)
+	checkRangeResponseMatch(t, b.BatchTx(), b.ReadTx(), schema.Test, []byte("foo"), []byte("foo3"), 1)
+	checkForEach(t, b.BatchTx(), b.ReadTx(), [][]byte{[]byte("foo1")}, [][]byte{[]byte("bar1")})
+
+	crtx := b.ConcurrentReadTx()
+	crtx.RLock()
+	ks, _ := crtx.UnsafeRange(schema.Test, []byte("foo"), []byte("foo3"), 1)
+	checkUnsafeForEach(t, crtx, [][]byte{[]byte("foo1")}, [][]byte{[]byte("bar1")})
+	crtx.RUnlock()
+	if len(ks) != 1 || string(ks[0]) != "foo1" {
+		t.Fatalf("concurrent range got %q, want [foo1]", ks)
+	}
+
+	tx.Commit()
+	checkRangeResponseMatch(t, b.BatchTx(), b.ReadTx(), schema.Test, []byte("foo"), []byte("foo3"), 1)
+}
+
+func TestRangeAfterDeleteThenPutMatch(t *testing.T) {
+	b, _ := betesting.NewTmpBackend(t, time.Hour, 10000)
+	defer betesting.Close(t, b)
+
+	tx := b.BatchTx()
+	tx.Lock()
+	tx.UnsafeCreateBucket(schema.Test)
+	tx.UnsafePut(schema.Test, []byte("foo"), []byte("old"))
+	tx.UnsafePut(schema.Test, []byte("foo1"), []byte("keep"))
+	tx.Unlock()
+	tx.Commit()
+
+	tx.Lock()
+	tx.UnsafeDelete(schema.Test, []byte("foo"))
+	tx.UnsafePut(schema.Test, []byte("foo"), []byte("new"))
+	tx.Unlock()
+	checkRangeResponseMatch(t, b.BatchTx(), b.ReadTx(), schema.Test, []byte("foo"), nil, 0)
+	checkRangeResponseMatch(t, b.BatchTx(), b.ReadTx(), schema.Test, []byte("foo1"), nil, 0)
+
+	tx.Commit()
+	checkRangeResponseMatch(t, b.BatchTx(), b.ReadTx(), schema.Test, []byte("foo"), nil, 0)
+}
+
+func TestBufferedNilValuePutIsNotTombstone(t *testing.T) {
+	b, _ := betesting.NewTmpBackend(t, time.Hour, 10000)
+	defer betesting.Close(t, b)
+
+	tx := b.BatchTx()
+	tx.Lock()
+	tx.UnsafeCreateBucket(schema.Test)
+	tx.UnsafePut(schema.Test, []byte("nil"), nil)
+	tx.UnsafePut(schema.Test, []byte("empty"), []byte{})
+	tx.UnsafeDelete(schema.Test, []byte("gone"))
+	tx.UnsafePut(schema.Test, []byte("gone"), nil)
+	tx.Unlock()
+
+	want := map[string]string{"nil": "", "empty": "", "gone": ""}
+	check := func(rtx backend.ReadTx) {
+		rtx.RLock()
+		defer rtx.RUnlock()
+		got := make(map[string]string)
+		if err := rtx.UnsafeForEach(schema.Test, func(k, v []byte) error {
+			got[string(k)] = string(v)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("ForEach mismatch (-want +got):\n%s", diff)
+		}
+		for k := range want {
+			if ks, vs := rtx.UnsafeRange(schema.Test, []byte(k), nil, 0); len(ks) != 1 || string(ks[0]) != k || len(vs) != 1 {
+				t.Fatalf("range %q got %q/%q, want key", k, ks, vs)
+			}
+		}
+	}
+	check(b.ReadTx())
+	check(b.ConcurrentReadTx())
+
+	tx.Commit()
+	check(b.ReadTx())
+}
+
+func TestDeleteCommitBatching(t *testing.T) {
+	b, _ := betesting.NewTmpBackend(t, time.Hour, 10000)
+	defer betesting.Close(t, b)
+
+	tx := b.BatchTx()
+	tx.Lock()
+	tx.UnsafeCreateBucket(schema.Test)
+	tx.UnsafeCreateBucket(schema.Key)
+	tx.UnsafePut(schema.Test, []byte("foo"), []byte("bar"))
+	tx.UnsafePut(schema.Test, []byte("foo1"), []byte("bar1"))
+	tx.UnsafeSeqPut(schema.Key, []byte("rev1"), []byte("kv1"))
+	tx.Unlock()
+	b.ForceCommit()
+
+	before := backend.CommitsForTest(b)
+	tx.Lock()
+	tx.UnsafeDelete(schema.Test, []byte("foo"))
+	tx.UnsafeDelete(schema.Test, []byte("missing"))
+	tx.Unlock()
+	if got := backend.CommitsForTest(b); got != before {
+		t.Fatalf("non-safe-range delete forced a commit: commits = %d, want %d", got, before)
+	}
+
+	b.ForceCommit()
+	checkForEach(t, b.BatchTx(), b.ReadTx(), [][]byte{[]byte("foo1")}, [][]byte{[]byte("bar1")})
+
+	before = backend.CommitsForTest(b)
+	tx.Lock()
+	tx.UnsafeDelete(schema.Key, []byte("rev1"))
+	tx.Unlock()
+	if got := backend.CommitsForTest(b); got != before+1 {
+		t.Fatalf("safe-range delete did not force a commit: commits = %d, want %d", got, before+1)
+	}
+	checkRangeResponseMatch(t, b.BatchTx(), b.ReadTx(), schema.Key, []byte("rev1"), nil, 0)
+}
+
+func TestBufferedDeleteRandomizedConsistency(t *testing.T) {
+	b, _ := betesting.NewTmpBackend(t, time.Hour, 10000)
+	defer betesting.Close(t, b)
+
+	tx := b.BatchTx()
+	tx.Lock()
+	tx.UnsafeCreateBucket(schema.Test)
+	tx.Unlock()
+	tx.Commit()
+
+	const steps = 600
+	rng := rand.New(rand.NewSource(23))
+	keys := []string{"k0", "k1", "k2", "k3", "k4", "k5"}
+	model := make(map[string]string)
+	for step := 0; step < steps; step++ {
+		tx.Lock()
+		k := keys[rng.Intn(len(keys))]
+		v := fmt.Sprintf("v%d", step)
+		switch rng.Intn(10) {
+		case 0, 1, 2, 3, 4:
+			tx.UnsafePut(schema.Test, []byte(k), []byte(v))
+			model[k] = v
+		case 5, 6, 7:
+			tx.UnsafeDelete(schema.Test, []byte(k))
+			delete(model, k)
+		case 8:
+			tx.UnsafeDelete(schema.Test, []byte(k))
+			tx.UnsafePut(schema.Test, []byte(k), []byte(v))
+			model[k] = v
+		default:
+			tx.UnsafePut(schema.Test, []byte(k), []byte(v))
+			tx.UnsafeDelete(schema.Test, []byte(k))
+			delete(model, k)
+		}
+		tx.Unlock()
+
+		if step%5 == 0 {
+			tx.Lock()
+			err := checkModel(tx, keys, model)
+			tx.Unlock()
+			require.NoError(t, err, "step %d batchTx", step)
+			rtx := b.ReadTx()
+			rtx.RLock()
+			err = checkModel(rtx, keys, model)
+			rtx.RUnlock()
+			require.NoError(t, err, "step %d readTx", step)
+			crtx := b.ConcurrentReadTx()
+			crtx.RLock()
+			err = checkModel(crtx, keys, model)
+			crtx.RUnlock()
+			require.NoError(t, err, "step %d concurrentReadTx", step)
+		}
+		if step%47 == 0 {
+			b.ForceCommit()
+		}
+	}
+	b.ForceCommit()
+	rtx := b.ReadTx()
+	rtx.RLock()
+	err := checkModel(rtx, keys, model)
+	rtx.RUnlock()
+	require.NoError(t, err, "after final commit")
+}
+
+func checkModel(rtx backend.UnsafeReader, keys []string, model map[string]string) error {
+	got := make(map[string]string)
+	if err := rtx.UnsafeForEach(schema.Test, func(k, v []byte) error {
+		if _, dup := got[string(k)]; dup {
+			return fmt.Errorf("duplicate key %q", k)
+		}
+		got[string(k)] = string(v)
+		return nil
+	}); err != nil {
+		return err
+	}
+	if diff := cmp.Diff(model, got); diff != "" {
+		return fmt.Errorf("state mismatch (-want +got):\n%s", diff)
+	}
+	for _, k := range keys {
+		want, ok := model[k]
+		ks, vs := rtx.UnsafeRange(schema.Test, []byte(k), nil, 0)
+		if (!ok && len(ks) != 0) || (ok && (len(ks) != 1 || string(ks[0]) != k || string(vs[0]) != want)) {
+			return fmt.Errorf("key %q got %q/%q, want %q (present=%v)", k, ks, vs, want, ok)
+		}
+	}
+	return nil
 }
 
 // runWriteback is used test the txWriteBuffer.writeback function, which is called inside tx.Unlock().

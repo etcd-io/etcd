@@ -336,19 +336,10 @@ func (t *batchTxBuffered) Unlock() {
 		// reaches the configured limit(batchLimit) to prevent it from
 		// becoming excessively large.
 		//
-		// But we also need to commit the transaction immediately if there
-		// is any pending deleting operation, otherwise etcd might run into
-		// a situation that it haven't finished committing the data into backend
-		// storage (note: etcd periodically commits the bbolt transactions
-		// instead of on each request) when it applies next request. Accordingly,
-		// etcd may still read the stale data from bbolt when processing next
-		// request. So it breaks the linearizability.
-		//
-		// Note we don't need to commit the transaction for put requests if
-		// it doesn't exceed the batch limit, because there is a buffer on top
-		// of the bbolt. Each time when etcd reads data from backend storage,
-		// it will read data from both bbolt and the buffer. But there is no
-		// such a buffer for delete requests.
+		// A delete on a safe-range bucket forces a commit (pendingDeleteOperations):
+		// range scans merge the read buffer with bolt and cannot hide a deleted
+		// key in bolt's current tx. Deletes on other buckets are buffered as
+		// tombstones, like puts, so reads observe them before the commit lands.
 		//
 		// Please also refer to
 		// https://github.com/etcd-io/etcd/pull/17119#issuecomment-1857547158
@@ -417,7 +408,12 @@ func (t *batchTxBuffered) UnsafeSeqPut(bucket Bucket, key []byte, value []byte) 
 
 func (t *batchTxBuffered) UnsafeDelete(bucketType Bucket, key []byte) {
 	t.batchTx.UnsafeDelete(bucketType, key)
-	t.pendingDeleteOperations++
+	if bucketType.IsSafeRangeBucket() {
+		// Safe-range deletes still force a commit; see Unlock.
+		t.pendingDeleteOperations++
+		return
+	}
+	t.buf.delete(bucketType, key)
 }
 
 func (t *batchTxBuffered) UnsafeDeleteBucket(bucket Bucket) {
