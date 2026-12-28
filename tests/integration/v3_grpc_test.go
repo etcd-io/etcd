@@ -1718,6 +1718,67 @@ func TestV3RangeStreamCount(t *testing.T) {
 	}
 }
 
+// TestV3RangeStreamNonKeySortTargetNoneOrder checks that RangeStream with a
+// non-key sort target and sort order NONE returns the same response as Range.
+// Such a request is accepted, but each chunk used to be sorted by the target,
+// so the next chunk resumed after the wrong key once the range spanned more
+// than one chunk.
+func TestV3RangeStreamNonKeySortTargetNoneOrder(t *testing.T) {
+	if integration.ThroughProxy {
+		t.Skip("RangeStream is not supported by the gRPC proxy")
+	}
+	integration.BeforeTest(t)
+	clus := integration.NewCluster(t, &integration.ClusterConfig{Size: 1})
+	t.Cleanup(func() { clus.Terminate(t) })
+
+	kvc := integration.ToGRPC(clus.RandClient()).KV
+	// Write z..a so that creation and modification order are the reverse of
+	// key order, and give "a" the largest value.
+	for c := byte('z'); c >= 'a'; c-- {
+		_, err := kvc.Put(t.Context(), &pb.PutRequest{Key: []byte{c}, Value: []byte{'z' - c + 'a'}})
+		require.NoError(t, err)
+	}
+	// Rewrite keys so that versions increase as keys decrease.
+	for i, c := 0, byte('z'); c >= 'a'; i, c = i+1, c-1 {
+		for j := 0; j < i; j++ {
+			_, err := kvc.Put(t.Context(), &pb.PutRequest{Key: []byte{c}, Value: []byte{'z' - c + 'a'}})
+			require.NoError(t, err)
+		}
+	}
+
+	targets := []pb.RangeRequest_SortTarget{
+		pb.RangeRequest_MOD,
+		pb.RangeRequest_CREATE,
+		pb.RangeRequest_VERSION,
+		pb.RangeRequest_VALUE,
+	}
+	for _, target := range targets {
+		for _, limit := range []int64{0, 3, 26} {
+			for _, keysOnly := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/limit=%d/keysOnly=%t", target, limit, keysOnly), func(t *testing.T) {
+					req := &pb.RangeRequest{
+						Key:        []byte("a"),
+						RangeEnd:   []byte("zz"),
+						SortTarget: target,
+						SortOrder:  pb.RangeRequest_NONE,
+						Limit:      limit,
+						KeysOnly:   keysOnly,
+					}
+					want, err := kvc.Range(t.Context(), req)
+					require.NoError(t, err)
+					got := rangeStream(t, kvc, req)
+					require.Equal(t, want.Count, got.Count, "Count")
+					require.Equal(t, want.More, got.More, "More")
+					require.Equal(t, want.Header.Revision, got.Header.Revision, "Revision")
+					if diff := cmp.Diff(want.Kvs, got.Kvs, protocmp.Transform()); diff != "" {
+						t.Errorf("streamed kvs differ from Range (-want +got):\n%s", diff)
+					}
+				})
+			}
+		}
+	}
+}
+
 // TestV3RangeStreamPartialThenCompacted verifies that once the stream has
 // emitted partial results at a pinned revision, a compaction past that
 // revision causes the next chunk to surface ErrCompacted instead of silently
