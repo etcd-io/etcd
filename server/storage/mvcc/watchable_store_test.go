@@ -987,3 +987,107 @@ func TestStressWatchCancelClose(t *testing.T) {
 
 	wg.Wait()
 }
+
+func TestWatchableStoreRestoreConcurrentWriteDeadlock(t *testing.T) {
+	b1, _ := betesting.NewDefaultTmpBackend(t)
+	b2, _ := betesting.NewDefaultTmpBackend(t)
+	s := New(zaptest.NewLogger(t), b1, &lease.FakeLessor{}, StoreConfig{})
+	repaired := false
+	defer func() {
+		if repaired {
+			s.Close()
+			b1.Close()
+			b2.Close()
+		}
+	}()
+
+	// Hold store.mu.RLock() via an active write transaction with a staged mutation.
+	tw := s.Write(traceutil.TODO())
+	tw.Put([]byte("k1"), []byte("v1"), lease.NoLease)
+
+	restoreReady := make(chan struct{})
+	restoreDone := make(chan error, 1)
+	go func() {
+		close(restoreReady)
+		restoreDone <- s.Restore(b2)
+	}()
+	<-restoreReady
+	// Give Restore a brief window to block on its first contended lock.
+	time.Sleep(20 * time.Millisecond)
+
+	writeEndDone := make(chan struct{})
+	go func() {
+		tw.End()
+		close(writeEndDone)
+	}()
+
+	select {
+	case <-writeEndDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deadlock between WatchableKV Write.End() and Restore()")
+	}
+
+	select {
+	case err := <-restoreDone:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Restore() blocked indefinitely after Write.End()")
+	}
+	repaired = true
+}
+
+func TestWatchableStoreProgressConcurrentCommitDeadlock(t *testing.T) {
+	b, _ := betesting.NewDefaultTmpBackend(t)
+	s := New(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
+	ws := s.NewWatchStream()
+	clean := false
+	defer func() {
+		if clean {
+			ws.Close()
+			cleanup(s, b)
+		}
+	}()
+
+	wid, err := ws.Watch(t.Context(), 0, []byte("watched-key"), nil, 0)
+	require.NoError(t, err)
+
+	// 1. G1 holds store.mu.RLock() in an open write transaction.
+	tw := s.Write(traceutil.TODO())
+	tw.Put([]byte("watched-key"), []byte("v1"), lease.NoLease)
+
+	// 2. G2 queues a writer on store.mu.Lock(), activating sync.RWMutex writer-preferring barrier.
+	commitDone := make(chan struct{})
+	go func() {
+		s.Commit()
+		close(commitDone)
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	// 3. G3 requests watch progress while store.mu has a pending writer.
+	progressDone := make(chan struct{})
+	go func() {
+		ws.RequestProgress(wid)
+		close(progressDone)
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	// 4. G1 completes the write transaction (acquires watchableStore.mu.Lock()).
+	writeEndDone := make(chan struct{})
+	go func() {
+		tw.End()
+		close(writeEndDone)
+	}()
+
+	for name, ch := range map[string]<-chan struct{}{
+		"Write.End":       writeEndDone,
+		"Commit":          commitDone,
+		"RequestProgress": progressDone,
+	} {
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("3-way deadlock detected waiting on %s", name)
+		}
+	}
+	clean = true
+}

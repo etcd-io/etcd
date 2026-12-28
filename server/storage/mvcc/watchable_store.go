@@ -205,9 +205,11 @@ func (s *watchableStore) cancelWatcher(wa *watcher) {
 }
 
 func (s *watchableStore) Restore(b backend.Backend) error {
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	err := s.store.Restore(b)
+	err := s.store.restoreLocked(b)
 	if err != nil {
 		return err
 	}
@@ -504,7 +506,7 @@ func (s *watchableStore) addVictim(victim watcherBatch) {
 	}
 }
 
-func (s *watchableStore) rev() int64 { return s.store.Rev() }
+func (s *watchableStore) rev() int64 { return s.store.CurrentRev() }
 
 func (s *watchableStore) progress(w *watcher) {
 	s.progressIfSync(map[WatchID]*watcher{w.id: w}, w.id)
