@@ -953,3 +953,41 @@ func TestFastLeaseKeepAliveValidate(t *testing.T) {
 		})
 	}
 }
+
+func TestMaxLearnersValidate(t *testing.T) {
+	tcs := []struct {
+		name        string
+		maxLearners int
+		wantErr     string
+	}{
+		{
+			name:        "Default config should pass",
+			maxLearners: NewConfig().MaxLearners,
+		},
+		{
+			name:        "Zero max learners should pass",
+			maxLearners: 0,
+		},
+		{
+			name:        "Positive max learners should pass",
+			maxLearners: 1,
+		},
+		{
+			name:        "Negative max learners should fail",
+			maxLearners: -1,
+			wantErr:     "--max-learners must be >= 0 (set to -1)",
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := *NewConfig()
+			cfg.MaxLearners = tc.maxLearners
+			err := cfg.Validate()
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
