@@ -103,3 +103,38 @@ func TestResumeElection(t *testing.T) {
 		t.Errorf("expected new leader to be 'candidate1' got %q", string(kv.Value))
 	}
 }
+
+func TestElectionCampaignSessionExpired(t *testing.T) {
+	cli, err := integration.NewClient(t, clientv3.Config{Endpoints: exampleEndpoints()})
+	require.NoError(t, err)
+	defer cli.Close()
+
+	s1, err := concurrency.NewSession(cli)
+	require.NoError(t, err)
+	defer s1.Close()
+	e1 := concurrency.NewElection(s1, "/my-election/")
+
+	s2, err := concurrency.NewSession(cli)
+	require.NoError(t, err)
+	e2 := concurrency.NewElection(s2, "/my-election/")
+
+	require.NoError(t, e1.Campaign(t.Context(), "candidate1"))
+
+	campaignDone := make(chan error, 1)
+	go func() {
+		// e2 blocks since e1 is already the leader
+		campaignDone <- e2.Campaign(t.Context(), "candidate2")
+	}()
+
+	// wait until e2 has registered its candidate key behind e1
+	require.Eventually(t, func() bool {
+		resp, err := cli.Get(t.Context(), "/my-election/", clientv3.WithPrefix())
+		return err == nil && len(resp.Kvs) == 2
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// revoke the session of e2 before e1 resigns
+	require.NoError(t, s2.Close())
+	require.NoError(t, e1.Resign(t.Context()))
+
+	require.ErrorIs(t, <-campaignDone, concurrency.ErrSessionExpired)
+}
