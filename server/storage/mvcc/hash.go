@@ -137,23 +137,31 @@ func (s *hashStorage) Hash() (hash uint32, revision int64, err error) {
 }
 
 func (s *hashStorage) HashByRev(rev int64) (KeyValueHash, int64, error) {
-	s.hashMu.RLock()
-	for _, h := range s.hashes {
-		if rev == h.Revision {
-			s.hashMu.RUnlock()
+	if rev != 0 {
+		s.hashMu.RLock()
+		for _, h := range s.hashes {
+			if rev == h.Revision {
+				s.hashMu.RUnlock()
 
-			s.store.revMu.RLock()
-			currentRev := s.store.currentRev
-			s.store.revMu.RUnlock()
-			return h, currentRev, nil
+				s.store.revMu.RLock()
+				currentRev := s.store.currentRev
+				s.store.revMu.RUnlock()
+				return h, currentRev, nil
+			}
 		}
+		s.hashMu.RUnlock()
 	}
-	s.hashMu.RUnlock()
 
 	return s.store.hashByRev(rev)
 }
 
 func (s *hashStorage) Store(hash KeyValueHash) {
+	// Revision 0 is the HashByRev sentinel for "current revision" (latest),
+	// so storing a revision-0 compaction hash would hijack HashByRev(0) and
+	// cause CompactHashCheck to query PeerHashByRev(0) on peers.
+	if hash.Revision <= 0 {
+		return
+	}
 	s.lg.Info("storing new hash",
 		zap.Uint32("hash", hash.Hash),
 		zap.Int64("revision", hash.Revision),
