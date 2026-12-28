@@ -336,19 +336,12 @@ func (t *batchTxBuffered) Unlock() {
 		// reaches the configured limit(batchLimit) to prevent it from
 		// becoming excessively large.
 		//
-		// But we also need to commit the transaction immediately if there
-		// is any pending deleting operation, otherwise etcd might run into
-		// a situation that it haven't finished committing the data into backend
-		// storage (note: etcd periodically commits the bbolt transactions
-		// instead of on each request) when it applies next request. Accordingly,
-		// etcd may still read the stale data from bbolt when processing next
-		// request. So it breaks the linearizability.
-		//
-		// Note we don't need to commit the transaction for put requests if
-		// it doesn't exceed the batch limit, because there is a buffer on top
-		// of the bbolt. Each time when etcd reads data from backend storage,
-		// it will read data from both bbolt and the buffer. But there is no
-		// such a buffer for delete requests.
+		// We also commit immediately if a delete was made on a safe-range
+		// bucket (pendingDeleteOperations), because range scans over such
+		// buckets merge the read buffer with bolt and cannot hide a deleted
+		// key that is still committed in bolt. Deletes on other buckets are
+		// buffered as tombstones in the read buffer (see UnsafeDelete), just
+		// like puts, so reads observe them before the commit lands.
 		//
 		// Please also refer to
 		// https://github.com/etcd-io/etcd/pull/17119#issuecomment-1857547158
@@ -417,7 +410,17 @@ func (t *batchTxBuffered) UnsafeSeqPut(bucket Bucket, key []byte, value []byte) 
 
 func (t *batchTxBuffered) UnsafeDelete(bucketType Bucket, key []byte) {
 	t.batchTx.UnsafeDelete(bucketType, key)
-	t.pendingDeleteOperations++
+	if bucketType.IsSafeRangeBucket() {
+		// Range scans over append-only buckets merge the buffer with bolt
+		// and do not consult per-key tombstones, so keep forcing a commit
+		// for them.
+		t.pendingDeleteOperations++
+		return
+	}
+	// Single-key lookups on other buckets can be shadowed by a buffered
+	// tombstone; delaying the commit lets deletes (e.g. lease revocations
+	// and expiry) batch like puts instead of each forcing an fsync.
+	t.buf.delete(bucketType, key)
 }
 
 func (t *batchTxBuffered) UnsafeDeleteBucket(bucket Bucket) {

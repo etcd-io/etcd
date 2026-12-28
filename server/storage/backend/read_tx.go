@@ -53,7 +53,7 @@ type baseReadTx struct {
 
 func (baseReadTx *baseReadTx) UnsafeForEach(bucket Bucket, visitor func(k, v []byte) error) error {
 	dups := make(map[string]struct{})
-	getDups := func(k, v []byte) error {
+	getDups := func(k []byte) error {
 		dups[string(k)] = struct{}{}
 		return nil
 	}
@@ -63,7 +63,7 @@ func (baseReadTx *baseReadTx) UnsafeForEach(bucket Bucket, visitor func(k, v []b
 		}
 		return visitor(k, v)
 	}
-	if err := baseReadTx.buf.ForEach(bucket, getDups); err != nil {
+	if err := baseReadTx.buf.ForEachKey(bucket, getDups); err != nil {
 		return err
 	}
 	baseReadTx.txMu.Lock()
@@ -86,7 +86,11 @@ func (baseReadTx *baseReadTx) UnsafeRange(bucketType Bucket, key, endKey []byte,
 	if limit > 1 && !bucketType.IsSafeRangeBucket() {
 		panic("do not use unsafeRange on non-keys bucket")
 	}
-	keys, vals := baseReadTx.buf.Range(bucketType, key, endKey, limit)
+	keys, vals, deleted := baseReadTx.buf.Range(bucketType, key, endKey, limit)
+	if deleted {
+		// A buffered tombstone shadows any committed value in bolt for this key.
+		return nil, nil
+	}
 	if int64(len(keys)) == limit {
 		return keys, vals
 	}
@@ -118,7 +122,21 @@ func (baseReadTx *baseReadTx) UnsafeRange(bucketType Bucket, key, endKey []byte,
 	baseReadTx.txMu.Unlock()
 
 	k2, v2 := unsafeRange(c, key, endKey, limit-int64(len(keys)))
+	if len(endKey) > 0 && !bucketType.IsSafeRangeBucket() {
+		k2, v2 = skipBufferedDeletes(c, bucketType, endKey, limit-int64(len(keys)), k2, v2, &baseReadTx.buf)
+	}
 	return append(k2, keys...), append(v2, vals...)
+}
+
+// skipBufferedDeletes advances past bolt keys shadowed by buffered deletion
+// tombstones. Buffered tombstones only exist on non-safe-range buckets, whose
+// range reads have limit 1, so at most one key is fetched at a time.
+func skipBufferedDeletes(c *bolt.Cursor, bucketType Bucket, endKey []byte, limit int64, keys, vals [][]byte, buf *txReadBuffer) ([][]byte, [][]byte) {
+	for len(keys) > 0 && buf.isDeleted(bucketType, keys[0]) {
+		key := append(append([]byte(nil), keys[0]...), 0)
+		keys, vals = unsafeRange(c, key, endKey, limit)
+	}
+	return keys, vals
 }
 
 type readTx struct {

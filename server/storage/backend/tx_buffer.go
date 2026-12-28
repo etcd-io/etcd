@@ -36,6 +36,7 @@ func (txb *txBuffer) reset() {
 			delete(txb.buckets, k)
 		}
 		v.used = 0
+		v.deleted = false
 	}
 }
 
@@ -81,6 +82,22 @@ func (txw *txWriteBuffer) putInternal(bucket Bucket, k, v []byte) {
 	b.add(k, v)
 }
 
+// delete records a buffered deletion as a tombstone so reads through the
+// read buffer observe it until the next commit. Only buckets whose ranges
+// are single-key lookups use tombstones; append-only (safe range) buckets
+// keep forcing a commit (see batchTxBuffered.UnsafeDelete).
+func (txw *txWriteBuffer) delete(bucket Bucket, k []byte) {
+	txw.bucket2seq[bucket.ID()] = false
+	b, ok := txw.buckets[bucket.ID()]
+	if !ok {
+		b = newBucketBuffer()
+		txw.buckets[bucket.ID()] = b
+	}
+	// Copy the key: callers such as TrimMembershipFromBackend pass keys owned
+	// by a bolt cursor, while the tombstone lives until the next writeback.
+	b.addDeleted(append([]byte(nil), k...))
+}
+
 func (txw *txWriteBuffer) reset() {
 	txw.txBuffer.reset()
 	for k := range txw.bucket2seq {
@@ -105,8 +122,14 @@ func (txw *txWriteBuffer) writeback(txr *txReadBuffer) {
 			continue
 		}
 		if seq, ok := txw.bucket2seq[k]; ok && !seq && wb.used > 1 {
-			// assume no duplicate keys
-			sort.Sort(wb)
+			if wb.deleted {
+				// Stable-sort and keep the newest write per key so a
+				// buffered delete and a put of the same key keep their order.
+				wb.dedupe()
+			} else {
+				// assume no duplicate keys
+				sort.Sort(wb)
+			}
 		}
 		rb.merge(wb)
 	}
@@ -122,11 +145,11 @@ type txReadBuffer struct {
 	bufVersion uint64
 }
 
-func (txr *txReadBuffer) Range(bucket Bucket, key, endKey []byte, limit int64) ([][]byte, [][]byte) {
+func (txr *txReadBuffer) Range(bucket Bucket, key, endKey []byte, limit int64) ([][]byte, [][]byte, bool) {
 	if b := txr.buckets[bucket.ID()]; b != nil {
 		return b.Range(key, endKey, limit)
 	}
-	return nil, nil
+	return nil, nil, false
 }
 
 func (txr *txReadBuffer) ForEach(bucket Bucket, visitor func(k, v []byte) error) error {
@@ -134,6 +157,22 @@ func (txr *txReadBuffer) ForEach(bucket Bucket, visitor func(k, v []byte) error)
 		return b.ForEach(visitor)
 	}
 	return nil
+}
+
+// ForEachKey visits every buffered key, including deletion tombstones.
+func (txr *txReadBuffer) ForEachKey(bucket Bucket, visitor func(k []byte) error) error {
+	if b := txr.buckets[bucket.ID()]; b != nil {
+		return b.ForEachKey(visitor)
+	}
+	return nil
+}
+
+func (txr *txReadBuffer) isDeleted(bucket Bucket, key []byte) bool {
+	if b := txr.buckets[bucket.ID()]; b != nil {
+		idx := sort.Search(b.used, func(i int) bool { return bytes.Compare(b.buf[i].key, key) >= 0 })
+		return idx < b.used && bytes.Equal(b.buf[idx].key, key) && b.buf[idx].val == nil
+	}
+	return false
 }
 
 // unsafeCopy returns a copy of txReadBuffer, caller should acquire backend.readTx.RLock()
@@ -155,45 +194,63 @@ type kv struct {
 	val []byte
 }
 
+// emptyValue is stored for puts with a nil value, so that a nil val in the
+// buffer always denotes a deletion tombstone.
+var emptyValue = []byte{}
+
 // bucketBuffer buffers key-value pairs that are pending commit.
 type bucketBuffer struct {
 	buf []kv
 	// used tracks number of elements in use so buf can be reused without reallocation.
 	used int
+	// deleted records whether buf may hold a deletion tombstone (val == nil).
+	deleted bool
 }
 
 func newBucketBuffer() *bucketBuffer {
 	return &bucketBuffer{buf: make([]kv, bucketBufferInitialSize), used: 0}
 }
 
-func (bb *bucketBuffer) Range(key, endKey []byte, limit int64) (keys [][]byte, vals [][]byte) {
+func (bb *bucketBuffer) Range(key, endKey []byte, limit int64) (keys [][]byte, vals [][]byte, deleted bool) {
 	f := func(i int) bool { return bytes.Compare(bb.buf[i].key, key) >= 0 }
 	idx := sort.Search(bb.used, f)
 	if idx < 0 || idx >= bb.used {
-		return nil, nil
+		return nil, nil, false
 	}
 	if len(endKey) == 0 {
 		if bytes.Equal(key, bb.buf[idx].key) {
+			if bb.buf[idx].val == nil {
+				// Buffered deletion tombstone.
+				return nil, nil, true
+			}
 			keys = append(keys, bb.buf[idx].key)
 			vals = append(vals, bb.buf[idx].val)
 		}
-		return keys, vals
+		return keys, vals, false
 	}
 	if bytes.Compare(endKey, bb.buf[idx].key) <= 0 {
-		return nil, nil
+		return nil, nil, false
 	}
 	for i := idx; i < bb.used && int64(len(keys)) < limit; i++ {
 		if bytes.Compare(endKey, bb.buf[i].key) <= 0 {
 			break
 		}
+		if bb.buf[i].val == nil {
+			// Buffered deletion tombstone.
+			continue
+		}
 		keys = append(keys, bb.buf[i].key)
 		vals = append(vals, bb.buf[i].val)
 	}
-	return keys, vals
+	return keys, vals, false
 }
 
 func (bb *bucketBuffer) ForEach(visitor func(k, v []byte) error) error {
 	for i := 0; i < bb.used; i++ {
+		if bb.buf[i].val == nil {
+			// Buffered deletion tombstone.
+			continue
+		}
 		if err := visitor(bb.buf[i].key, bb.buf[i].val); err != nil {
 			return err
 		}
@@ -201,7 +258,28 @@ func (bb *bucketBuffer) ForEach(visitor func(k, v []byte) error) error {
 	return nil
 }
 
+func (bb *bucketBuffer) ForEachKey(visitor func(k []byte) error) error {
+	for i := 0; i < bb.used; i++ {
+		if err := visitor(bb.buf[i].key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (bb *bucketBuffer) add(k, v []byte) {
+	if v == nil {
+		v = emptyValue
+	}
+	bb.addKV(k, v)
+}
+
+func (bb *bucketBuffer) addDeleted(k []byte) {
+	bb.addKV(k, nil)
+	bb.deleted = true
+}
+
+func (bb *bucketBuffer) addKV(k, v []byte) {
 	bb.buf[bb.used].key, bb.buf[bb.used].val = k, v
 	bb.used++
 	if bb.used == len(bb.buf) {
@@ -214,8 +292,9 @@ func (bb *bucketBuffer) add(k, v []byte) {
 // merge merges data from bbsrc into bb.
 func (bb *bucketBuffer) merge(bbsrc *bucketBuffer) {
 	for i := 0; i < bbsrc.used; i++ {
-		bb.add(bbsrc.buf[i].key, bbsrc.buf[i].val)
+		bb.addKV(bbsrc.buf[i].key, bbsrc.buf[i].val)
 	}
+	bb.deleted = bb.deleted || bbsrc.deleted
 	if bb.used == bbsrc.used {
 		return
 	}
@@ -251,8 +330,9 @@ func (bb *bucketBuffer) CopyUsed() *bucketBuffer {
 	verify.Assert(bb.used <= len(bb.buf),
 		"used (%d) should never be bigger than the length of buf (%d)", bb.used, len(bb.buf))
 	bbCopy := bucketBuffer{
-		buf:  make([]kv, bb.used),
-		used: bb.used,
+		buf:     make([]kv, bb.used),
+		used:    bb.used,
+		deleted: bb.deleted,
 	}
 	copy(bbCopy.buf, bb.buf[:bb.used])
 	return &bbCopy
