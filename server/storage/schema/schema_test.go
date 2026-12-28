@@ -117,6 +117,34 @@ func TestValidate(t *testing.T) {
 	}
 }
 
+func TestMalformedStorageVersionIsRejected(t *testing.T) {
+	lg := zap.NewNop()
+	dataPath := setupBackendData(t, version.V3_8, func(tx backend.UnsafeReadWriter) {
+		UnsafeUpdateConsistentIndex(tx, 1, 1)
+		tx.UnsafePut(Meta, MetaStorageVersionName, []byte("not-semver"))
+	})
+
+	be := backend.NewDefaultBackend(lg, dataPath)
+	defer be.Close()
+
+	require.ErrorContains(t, Migrate(lg, be.BatchTx(), nil, version.V3_8), "cannot detect storage schema version")
+
+	tx := be.ReadTx()
+	tx.RLock()
+	_, storedVersion := tx.UnsafeRange(Meta, MetaStorageVersionName, nil, 1)
+	var storedVersionValue []byte
+	if len(storedVersion) != 0 {
+		storedVersionValue = append([]byte(nil), storedVersion[0]...)
+	}
+	tx.RUnlock()
+	require.Len(t, storedVersion, 1)
+	require.Equal(t, []byte("not-semver"), storedVersionValue)
+
+	_, err := DetectSchemaVersion(lg, be.ReadTx())
+	require.ErrorContains(t, err, "invalid storage version")
+	require.ErrorContains(t, Validate(lg, be.ReadTx()), "invalid storage version")
+}
+
 func TestMigrate(t *testing.T) {
 	tcs := []struct {
 		name    string

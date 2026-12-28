@@ -15,6 +15,7 @@
 package schema
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/Masterminds/semver/v3"
@@ -24,6 +25,8 @@ import (
 	"go.etcd.io/etcd/server/v3/storage/backend"
 	"go.etcd.io/etcd/server/v3/storage/wal"
 )
+
+var errMissingTermInformation = errors.New("missing term information")
 
 // Validate checks provided backend to confirm that schema used is supported.
 func Validate(lg *zap.Logger, tx backend.ReadTx) error {
@@ -35,6 +38,9 @@ func Validate(lg *zap.Logger, tx backend.ReadTx) error {
 func unsafeValidate(lg *zap.Logger, tx backend.UnsafeReader) error {
 	current, err := UnsafeDetectSchemaVersion(lg, tx)
 	if err != nil {
+		if !errors.Is(err, errMissingTermInformation) {
+			return err
+		}
 		// v3.5 requires a wal snapshot to persist its fields, so we can assign it a schema version.
 		lg.Warn("Failed to detect storage schema version. Please wait till wal snapshot before upgrading cluster.")
 		return nil
@@ -90,9 +96,13 @@ func DetectSchemaVersion(lg *zap.Logger, tx backend.ReadTx) (v semver.Version, e
 
 // UnsafeDetectSchemaVersion non-threadsafe version of DetectSchemaVersion.
 func UnsafeDetectSchemaVersion(lg *zap.Logger, tx backend.UnsafeReader) (v semver.Version, err error) {
-	vp := UnsafeReadStorageVersion(tx)
-	if vp != nil {
-		return *vp, nil
+	_, vs := tx.UnsafeRange(Meta, MetaStorageVersionName, nil, 1)
+	if len(vs) != 0 {
+		parsed, err := semver.NewVersion(string(vs[0]))
+		if err != nil {
+			return v, fmt.Errorf("invalid storage version %q: %w", string(vs[0]), err)
+		}
+		return *parsed, nil
 	}
 
 	// TODO: remove the operations of reading the field `term`
@@ -102,7 +112,7 @@ func UnsafeDetectSchemaVersion(lg *zap.Logger, tx backend.UnsafeReader) (v semve
 	// fields to identify the etcd's storage version.
 	_, term := UnsafeReadConsistentIndex(tx)
 	if term == 0 {
-		return v, fmt.Errorf("missing term information")
+		return v, errMissingTermInformation
 	}
 	return version.V3_5, nil
 }
