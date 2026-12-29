@@ -46,7 +46,7 @@ func TestPeriodicHourly(t *testing.T) {
 	// compaction doesn't happen til 2 hours elapse
 	for i := 0; i < initialIntervals-1; i++ {
 		waitOneAction(t, rg)
-		fc.Advance(tb.getRetryInterval())
+		advanceClock(t, fc, tb.getRetryInterval())
 	}
 
 	// very first compaction
@@ -65,7 +65,7 @@ func TestPeriodicHourly(t *testing.T) {
 		// advance one hour, one revision for each interval
 		for j := 0; j < intervalsPerPeriod; j++ {
 			waitOneAction(t, rg)
-			fc.Advance(tb.getRetryInterval())
+			advanceClock(t, fc, tb.getRetryInterval())
 		}
 
 		a, err = waitWithRetry(t, compactable)
@@ -97,7 +97,7 @@ func TestPeriodicMinutes(t *testing.T) {
 	// compaction doesn't happen til 5 minutes elapse
 	for i := 0; i < initialIntervals-1; i++ {
 		waitOneAction(t, rg)
-		fc.Advance(tb.getRetryInterval())
+		advanceClock(t, fc, tb.getRetryInterval())
 	}
 
 	// very first compaction
@@ -115,7 +115,7 @@ func TestPeriodicMinutes(t *testing.T) {
 		// advance 5-minute, one revision for each interval
 		for j := 0; j < intervalsPerPeriod; j++ {
 			waitOneAction(t, rg)
-			fc.Advance(tb.getRetryInterval())
+			advanceClock(t, fc, tb.getRetryInterval())
 		}
 
 		a, err := waitWithRetry(t, compactable)
@@ -145,7 +145,7 @@ func TestPeriodicPause(t *testing.T) {
 	// tb will collect 3 hours of revisions but not compact since paused
 	for i := 0; i < n*3; i++ {
 		waitOneAction(t, rg)
-		fc.Advance(tb.getRetryInterval())
+		advanceClock(t, fc, tb.getRetryInterval())
 	}
 	// t.revs = [21 22 23 24 25 26 27 28 29 30]
 
@@ -160,7 +160,7 @@ func TestPeriodicPause(t *testing.T) {
 	waitOneAction(t, rg)
 
 	// unblock clock, will kick off a compaction at T=3h6m by retry
-	fc.Advance(tb.getRetryInterval())
+	advanceClock(t, fc, tb.getRetryInterval())
 
 	// T=3h6m
 	a, err := waitWithRetry(t, compactable)
@@ -194,7 +194,7 @@ func TestPeriodicSkipRevNotChange(t *testing.T) {
 		// every time set the same revision with 100
 		rg.SetRev(int64(100))
 		waitOneAction(t, rg)
-		fc.Advance(tb.getRetryInterval())
+		advanceClock(t, fc, tb.getRetryInterval())
 	}
 
 	// very first compaction
@@ -214,7 +214,7 @@ func TestPeriodicSkipRevNotChange(t *testing.T) {
 		for j := 0; j < intervalsPerPeriod; j++ {
 			rg.SetRev(int64(100))
 			waitOneAction(t, rg)
-			fc.Advance(tb.getRetryInterval())
+			advanceClock(t, fc, tb.getRetryInterval())
 		}
 
 		_, err = compactable.Wait(1)
@@ -226,7 +226,7 @@ func TestPeriodicSkipRevNotChange(t *testing.T) {
 	// when revision changed, compaction is normally
 	for i := 0; i < initialIntervals; i++ {
 		waitOneAction(t, rg)
-		fc.Advance(tb.getRetryInterval())
+		advanceClock(t, fc, tb.getRetryInterval())
 	}
 
 	a, err = waitWithRetry(t, compactable)
@@ -244,6 +244,18 @@ func waitOneAction(t *testing.T, r testutil.Recorder) {
 	if actions, _ := r.Wait(1); len(actions) != 1 {
 		t.Errorf("expect 1 action, got %v instead", len(actions))
 	}
+}
+
+// advanceClock advances the fake clock once the compactor is waiting on it.
+// waitOneAction only observes that the compactor recorded a revision; if the
+// clock advances before the compactor registers its next timer, the tick is
+// lost and the test blocks forever waiting for a compaction that never runs.
+func advanceClock(t *testing.T, fc *clockwork.FakeClock, d time.Duration) {
+	t.Helper()
+	if err := fc.BlockUntilContext(t.Context(), 1); err != nil {
+		t.Fatalf("failed to wait for compactor on the fake clock: %v", err)
+	}
+	fc.Advance(d)
 }
 
 func waitWithRetry(t *testing.T, compactable *fakeCompactable) ([]testutil.Action, error) {
