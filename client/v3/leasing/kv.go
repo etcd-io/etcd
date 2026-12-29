@@ -337,8 +337,19 @@ func (lkv *leasingKV) get(ctx context.Context, op v3.Op) (*v3.GetResponse, error
 	return getResp, nil
 }
 
+// leaseEnd returns the end of the leasing-key range corresponding to a
+// user-key range end. The WithFromKey sentinel "\x00" means "from key to
+// the end of the key space"; prefixing the sentinel would produce an
+// empty range, so map it to the end of the leasing prefix instead.
+func leaseEnd(pfx, end string) string {
+	if end == "\x00" {
+		return v3.GetPrefixRangeEnd(pfx)
+	}
+	return pfx + end
+}
+
 func (lkv *leasingKV) deleteRangeRPC(ctx context.Context, maxLeaseRev int64, key, end string) (*v3.DeleteResponse, error) {
-	lkey, lend := lkv.pfx+key, lkv.pfx+end
+	lkey, lend := lkv.pfx+key, leaseEnd(lkv.pfx, end)
 	resp, err := lkv.kv.Txn(ctx).If(
 		v3.Compare(v3.CreateRevision(lkey).WithRange(lend), "<", maxLeaseRev+1),
 	).Then(
@@ -423,7 +434,7 @@ func (lkv *leasingKV) revoke(ctx context.Context, key string, op v3.Op) (*v3.Txn
 func (lkv *leasingKV) revokeRange(ctx context.Context, begin, end string) (int64, error) {
 	lkey, lend := lkv.pfx+begin, ""
 	if len(end) > 0 {
-		lend = lkv.pfx + end
+		lend = leaseEnd(lkv.pfx, end)
 	}
 	leaseKeys, err := lkv.kv.Get(ctx, lkey, v3.WithRange(lend))
 	if err != nil {
