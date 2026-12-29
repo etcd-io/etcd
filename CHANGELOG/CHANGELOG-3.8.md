@@ -40,3 +40,4 @@ See [List of metrics](https://etcd.io/docs/latest/metrics/) for all metrics per 
 
 - Expose the full set of Go `runtime/metrics` on `/metrics` when `--metrics extensive` is set.
 - Add [`etcd_disk_backend_defrag_blocking_duration_seconds`](https://github.com/etcd-io/etcd/pull/22425)
+- Remove [`etcd_snap_fsync_duration_seconds`, `etcd_debugging_snap_save_total_duration_seconds` and `etcd_debugging_snap_save_marshalling_duration_seconds`](https://github.com/etcd-io/etcd/pull/23245), which were only observed when saving v2 snapshots.
