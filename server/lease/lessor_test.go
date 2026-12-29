@@ -530,6 +530,42 @@ func TestLessorExpireAndDemote(t *testing.T) {
 	}
 }
 
+// TestLessorRenewAfterDemote ensures that Renew returns ErrNotPrimary without
+// refreshing the lease if the lessor is demoted while Renew is not holding the lock.
+func TestLessorRenewAfterDemote(t *testing.T) {
+	lg := zap.NewNop()
+	dir, be := NewTestBackend(t)
+	defer os.RemoveAll(dir)
+	defer be.Close()
+
+	le := newLessor(lg, be, clusterLatest(), LessorConfig{MinLeaseTTL: minLeaseTTL})
+	defer le.Stop()
+	le.Promote(0)
+
+	l, err := le.Grant(1, 30)
+	if err != nil {
+		t.Fatalf("failed to grant lease: %v", err)
+	}
+	// A saved remaining TTL makes Renew call the checkpointer without holding le.mu.
+	if err := le.Checkpoint(l.ID, 20); err != nil {
+		t.Fatalf("failed to checkpoint lease: %v", err)
+	}
+	le.SetCheckpointer(func(context.Context, *pb.LeaseCheckpointRequest) error {
+		le.Demote()
+		return nil
+	})
+
+	if ttl, err := le.Renew(l.ID); !errors.Is(err, ErrNotPrimary) || ttl != -1 {
+		t.Errorf("Renew = (%d, %v), want (-1, ErrNotPrimary)", ttl, err)
+	}
+	if l.expired() || l.Remaining() < time.Hour {
+		t.Errorf("lease expires in %v on a demoted lessor, want never", l.Remaining())
+	}
+	if n := le.leaseExpiredNotifier.Len(); n != 0 {
+		t.Errorf("leaseExpiredNotifier.Len() = %d on a demoted lessor, want 0", n)
+	}
+}
+
 func TestLessorMaxTTL(t *testing.T) {
 	lg := zap.NewNop()
 	dir, be := NewTestBackend(t)
