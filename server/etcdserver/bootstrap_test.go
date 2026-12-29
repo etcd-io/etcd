@@ -279,8 +279,11 @@ func createSnapshotAndBackendDB(cfg config.ServerConfig, snapshotTerm, snapshotI
 	// create snapshot db file: "%016x.snap.db"
 	be := serverstorage.OpenBackend(cfg, nil)
 	schema.CreateMetaBucket(be.BatchTx())
-	schema.UnsafeUpdateConsistentIndex(be.BatchTx(), snapshotIndex, snapshotTerm)
-	schema.MustUnsafeSaveConfStateToBackend(cfg.Logger, be.BatchTx(), &confState)
+	tx := be.BatchTx()
+	tx.Lock()
+	schema.UnsafeUpdateConsistentIndex(tx, snapshotIndex, snapshotTerm)
+	schema.MustUnsafeSaveConfStateToBackend(cfg.Logger, tx, &confState)
+	tx.Unlock()
 	if err = be.Close(); err != nil {
 		return err
 	}
@@ -292,7 +295,10 @@ func createSnapshotAndBackendDB(cfg config.ServerConfig, snapshotTerm, snapshotI
 	// create backend db file
 	be = serverstorage.OpenBackend(cfg, nil)
 	schema.CreateMetaBucket(be.BatchTx())
-	schema.UnsafeUpdateConsistentIndex(be.BatchTx(), 1, 1)
+	tx = be.BatchTx()
+	tx.Lock()
+	schema.UnsafeUpdateConsistentIndex(tx, 1, 1)
+	tx.Unlock()
 	return be.Close()
 }
 

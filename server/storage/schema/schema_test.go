@@ -257,7 +257,10 @@ func TestMigrate(t *testing.T) {
 			if err != nil && !strings.Contains(err.Error(), tc.expectErrorMsg) {
 				t.Errorf("Migrate(lg, tx, %q) = %q, expected error message: %q", tc.targetVersion, err, tc.expectErrorMsg)
 			}
-			v := UnsafeReadStorageVersion(b.BatchTx())
+			tx := b.BatchTx()
+			tx.Lock()
+			v := UnsafeReadStorageVersion(tx)
+			tx.Unlock()
 			assert.Equal(t, tc.expectVersion, v)
 		})
 	}
