@@ -440,7 +440,11 @@ func (le *lessor) Renew(id LeaseID) (int64, error) {
 	}
 
 	le.mu.Lock()
-	// Re-check in case the lease was revoked immediately after the previous check
+	// Re-check in case the lessor was demoted or the lease was revoked after the previous check.
+	if !le.isPrimary() {
+		le.mu.Unlock()
+		return -1, ErrNotPrimary
+	}
 	l = le.leaseMap[id]
 	if l == nil {
 		le.mu.Unlock()
