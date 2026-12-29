@@ -1797,7 +1797,17 @@ func (s *EtcdServer) configure(ctx context.Context, cc *raftpb.ConfChange) ([]*m
 // with the static clientURLs of the server.
 // The function keeps attempting to register until it succeeds,
 // or its server is stopped.
+//
+// A proposal can be accepted by raft and still never reach the leader, e.g.
+// when applySnapshot replaces the transport peers right after it was queued.
+// Nothing retries it, so each attempt is capped at one election timeout
+// instead of waiting the full timeout. Re-proposing is safe because setting
+// the member attributes is idempotent.
 func (s *EtcdServer) publishV3(timeout time.Duration) {
+	attemptTimeout := timeout
+	if et := s.Cfg.ElectionTimeout(); et > 0 && et < attemptTimeout {
+		attemptTimeout = et
+	}
 	req := &membershippb.ClusterMemberAttrSetRequest{
 		Member_ID: uint64(s.MemberID()),
 		MemberAttributes: &membershippb.Attributes{
@@ -1821,7 +1831,7 @@ func (s *EtcdServer) publishV3(timeout time.Duration) {
 		default:
 		}
 
-		ctx, cancel := context.WithTimeout(s.ctx, timeout)
+		ctx, cancel := context.WithTimeout(s.ctx, attemptTimeout)
 		_, err := s.raftRequest(ctx, &pb.InternalRaftRequest{ClusterMemberAttrSet: req})
 		cancel()
 		switch err {
