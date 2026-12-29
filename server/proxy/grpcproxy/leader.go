@@ -16,11 +16,13 @@ package grpcproxy
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sync"
 
 	"golang.org/x/time/rate"
 
+	rpctypes "go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
@@ -66,10 +68,18 @@ func (l *leader) recvLoop() {
 			continue
 		}
 		if cresp.Err() != nil {
-			l.loseLeader()
-			if clientv3.IsConnCanceled(cresp.Err()) {
+			switch {
+			case clientv3.IsConnCanceled(cresp.Err()):
+				l.loseLeader()
 				close(l.disconnc)
 				return
+			case errors.Is(cresp.Err(), rpctypes.ErrNoLeader):
+				l.loseLeader()
+			default:
+				// The watch was refused for a reason unrelated to leadership
+				// (for example, missing credentials), so leadership is unknown
+				// rather than lost.
+				l.gotLeader()
 			}
 			continue
 		}

@@ -150,6 +150,12 @@ func newPipeStream(ctx context.Context, ssHandler func(chanServerStream) error) 
 	cs := chanClientStream{headerc, trailerc, cli}
 
 	sctx, scancel := context.WithCancel(ctx)
+	// Emulate a real gRPC server stream: the client's outgoing metadata is
+	// exposed as incoming metadata, and outgoing metadata is not inherited.
+	if md, ok := metadata.FromOutgoingContext(ctx); ok {
+		sctx = metadata.NewIncomingContext(sctx, md)
+	}
+	sctx = metadata.NewOutgoingContext(sctx, nil)
 	srv := &chanStream{recvc: ch2, sendc: ch1, ctx: sctx, cancel: scancel}
 	ss := chanServerStream{headerc, trailerc, srv, nil}
 

@@ -17,8 +17,11 @@ package adapter
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"testing"
+
+	"google.golang.org/grpc/metadata"
 )
 
 // TestPipeStream_HandlerSuccessReturnsEOF verifies that when a server-streaming
@@ -79,5 +82,28 @@ func TestPipeStream_HandlerErrorPropagated(t *testing.T) {
 
 	if err := cs.RecvMsg(&v); !errors.Is(err, handlerErr) { //nolint:staticcheck
 		t.Fatalf("RecvMsg() = %v, want %v", err, handlerErr)
+	}
+}
+
+func TestPipeStream_Metadata(t *testing.T) {
+	ctx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs("key", "value"))
+	cs := newPipeStream(ctx, func(ss chanServerStream) error {
+		incoming, ok := metadata.FromIncomingContext(ss.Context())
+		if !ok {
+			return errors.New("missing incoming metadata")
+		}
+		if got := incoming.Get("key"); len(got) != 1 || got[0] != "value" {
+			return fmt.Errorf("unexpected incoming metadata: %v", incoming)
+		}
+		outgoing, _ := metadata.FromOutgoingContext(ss.Context())
+		if len(outgoing) != 0 {
+			return fmt.Errorf("unexpected outgoing metadata: %v", outgoing)
+		}
+		return nil
+	})
+
+	var v any
+	if err := cs.RecvMsg(&v); !errors.Is(err, io.EOF) { //nolint:staticcheck
+		t.Fatalf("RecvMsg() = %v, want io.EOF", err)
 	}
 }
