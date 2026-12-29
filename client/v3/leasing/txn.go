@@ -97,7 +97,7 @@ func (txn *txnLeasing) fallback(ops []v3.Op) (fbOps []v3.Op) {
 		}
 		lkey, lend := txn.lkv.pfx+string(op.KeyBytes()), ""
 		if len(op.RangeBytes()) > 0 {
-			lend = txn.lkv.pfx + string(op.RangeBytes())
+			lend = leaseEnd(txn.lkv.pfx, string(op.RangeBytes()))
 		}
 		fbOps = append(fbOps, v3.OpGet(lkey, v3.WithRange(lend)))
 	}
@@ -142,7 +142,7 @@ func (txn *txnLeasing) guardRanges(ops []v3.Op) (cmps []v3.Cmp, err error) {
 
 		noKeyUpdate := v3.Compare(v3.ModRevision(key).WithRange(end), "<", maxModRev+1)
 		noLeaseUpdate := v3.Compare(
-			v3.CreateRevision(txn.lkv.pfx+key).WithRange(txn.lkv.pfx+end),
+			v3.CreateRevision(txn.lkv.pfx+key).WithRange(leaseEnd(txn.lkv.pfx, end)),
 			"<",
 			maxRevLK+1)
 		cmps = append(cmps, noKeyUpdate, noLeaseUpdate)
