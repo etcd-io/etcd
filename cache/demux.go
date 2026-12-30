@@ -238,7 +238,7 @@ func (d *Demux) broadcastLocked(resp clientv3.WatchResponse) {
 
 func (d *Demux) broadcastProgressLocked(progressRev int64) {
 	for w, nextRev := range d.activeWatchers {
-		if nextRev >= progressRev {
+		if nextRev > progressRev {
 			continue
 		}
 		resp := clientv3.WatchResponse{
