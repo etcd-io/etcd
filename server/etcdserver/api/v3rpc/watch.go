@@ -337,9 +337,11 @@ func (sws *serverWatchStream) recvLoop() error {
 				attribute.Bool("fragment", creq.Fragment),
 			))
 
+			// Hold sws.mu across Watch so sendLoop cannot observe the
+			// watcher's first response before its options are recorded.
+			sws.mu.Lock()
 			id, err := sws.watchStream.Watch(ctx, mvcc.WatchID(creq.WatchId), creq.Key, creq.RangeEnd, creq.StartRevision, filters...)
 			if err == nil {
-				sws.mu.Lock()
 				if creq.ProgressNotify {
 					sws.progress[id] = true
 				}
@@ -349,10 +351,10 @@ func (sws *serverWatchStream) recvLoop() error {
 				if creq.Fragment {
 					sws.fragment[id] = true
 				}
-				sws.mu.Unlock()
 			} else {
 				id = clientv3.InvalidWatchID
 			}
+			sws.mu.Unlock()
 
 			wr := &pb.WatchResponse{
 				Header:   sws.newResponseHeader(sws.watchStream.Rev()),
