@@ -344,6 +344,101 @@ func TestWatchStreamCancelWatcherByID(t *testing.T) {
 	}
 }
 
+func TestWatchStreamMaxWatchers(t *testing.T) {
+	b, _ := betesting.NewDefaultTmpBackend(t)
+	s := New(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
+	defer cleanup(s, b)
+
+	t.Run("at limit", func(t *testing.T) {
+		w := s.NewWatchStream(2)
+		defer w.Close()
+
+		for i := 0; i < 2; i++ {
+			if _, err := w.Watch(t.Context(), 0, []byte(fmt.Sprintf("key-%d", i)), nil, 0); err != nil {
+				t.Fatalf("watch %d failed: %v", i, err)
+			}
+		}
+	})
+
+	t.Run("over limit preserves existing watchers", func(t *testing.T) {
+		w := s.NewWatchStream(2)
+		defer w.Close()
+
+		ids := make([]WatchID, 2)
+		for i := range ids {
+			id, err := w.Watch(t.Context(), 0, []byte(fmt.Sprintf("key-%d", i)), nil, 0)
+			if err != nil {
+				t.Fatalf("watch %d failed: %v", i, err)
+			}
+			ids[i] = id
+		}
+		if _, err := w.Watch(t.Context(), 0, []byte("key-2"), nil, 0); !errors.Is(err, ErrTooManyWatchers) {
+			t.Fatalf("third watch error = %v, want %v", err, ErrTooManyWatchers)
+		}
+
+		for i := range ids {
+			w.RequestProgress(ids[i])
+		}
+		responses := collectWatchResponsesForWatchers(t, w.Chan(), ids...)
+		for _, id := range ids {
+			if got := responses[id].WatchID; got != id {
+				t.Errorf("response WatchID = %d, want %d", got, id)
+			}
+		}
+	})
+
+	t.Run("cancel releases quota", func(t *testing.T) {
+		w := s.NewWatchStream(2)
+		defer w.Close()
+
+		id, err := w.Watch(t.Context(), 0, []byte("key-0"), nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Watch(t.Context(), 0, []byte("key-1"), nil, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Cancel(id); err != nil {
+			t.Fatalf("cancel failed: %v", err)
+		}
+		if _, err := w.Watch(t.Context(), 0, []byte("key-2"), nil, 0); err != nil {
+			t.Fatalf("watch after cancellation failed: %v", err)
+		}
+	})
+
+	t.Run("zero is unlimited", func(t *testing.T) {
+		w := s.NewWatchStream(0)
+		defer w.Close()
+
+		for i := 0; i < 3; i++ {
+			if _, err := w.Watch(t.Context(), 0, []byte(fmt.Sprintf("key-%d", i)), nil, 0); err != nil {
+				t.Fatalf("watch %d failed: %v", i, err)
+			}
+		}
+	})
+
+	t.Run("limits are independent per stream", func(t *testing.T) {
+		w1 := s.NewWatchStream(2)
+		defer w1.Close()
+		w2 := s.NewWatchStream(2)
+		defer w2.Close()
+
+		for i := 0; i < 2; i++ {
+			if _, err := w1.Watch(t.Context(), 0, []byte(fmt.Sprintf("stream-1-key-%d", i)), nil, 0); err != nil {
+				t.Fatalf("stream 1 watch %d failed: %v", i, err)
+			}
+			if _, err := w2.Watch(t.Context(), 0, []byte(fmt.Sprintf("stream-2-key-%d", i)), nil, 0); err != nil {
+				t.Fatalf("stream 2 watch %d failed: %v", i, err)
+			}
+		}
+		for i, w := range []WatchStream{w1, w2} {
+			if _, err := w.Watch(t.Context(), 0, []byte("extra"), nil, 0); !errors.Is(err, ErrTooManyWatchers) {
+				t.Errorf("stream %d third watch error = %v, want %v", i+1, err, ErrTooManyWatchers)
+			}
+		}
+	})
+}
+
 func TestWatcherRequestProgressBadId(t *testing.T) {
 	b, _ := betesting.NewDefaultTmpBackend(t)
 	s := newWatchableStore(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
