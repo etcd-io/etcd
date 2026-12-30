@@ -15,14 +15,18 @@
 package auth
 
 import (
+	"context"
 	"fmt"
 	"maps"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+	"google.golang.org/grpc/peer"
 )
 
 const (
@@ -201,6 +205,58 @@ func TestJWTTokenWithMissingFields(t *testing.T) {
 			if ok {
 				require.Equal(t, tc.username, ai.Username)
 				require.Equal(t, tc.revision, ai.Revision)
+			}
+		})
+	}
+}
+
+func TestJWTInvalidTokenRemote(t *testing.T) {
+	key := []byte("test-key")
+	method := jwt.SigningMethodHS256
+	missingUsername, err := jwt.NewWithClaims(method, jwt.MapClaims{"revision": 123}).SignedString(key)
+	require.NoError(t, err)
+	missingRevision, err := jwt.NewWithClaims(method, jwt.MapClaims{"username": "hello"}).SignedString(key)
+	require.NoError(t, err)
+
+	addr := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 12345}
+	for _, tc := range []struct {
+		name    string
+		token   string
+		message string
+	}{
+		{name: "invalid JWT", token: "invalid-token", message: "failed to parse a JWT token"},
+		{name: "missing username", token: missingUsername, message: "failed to obtain user claims from jwt token"},
+		{name: "missing revision", token: missingRevision, message: "failed to obtain revision claims from jwt token"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, p := range []struct {
+				name   string
+				ctx    context.Context
+				remote string
+			}{
+				{name: "with peer", ctx: peer.NewContext(t.Context(), &peer.Peer{Addr: addr}), remote: "192.0.2.1:12345"},
+				{name: "without peer", ctx: t.Context()},
+				{name: "nil peer", ctx: peer.NewContext(t.Context(), nil)},
+				{name: "nil address", ctx: peer.NewContext(t.Context(), &peer.Peer{})},
+			} {
+				t.Run(p.name, func(t *testing.T) {
+					core, logs := observer.New(zap.WarnLevel)
+					provider := &tokenJWT{lg: zap.New(core), signMethod: method, key: key}
+					ai, ok := provider.info(p.ctx, tc.token, 123)
+					require.Nil(t, ai)
+					require.False(t, ok)
+
+					entries := logs.All()
+					require.Len(t, entries, 1)
+					require.Equal(t, tc.message, entries[0].Message)
+					require.Equal(t, zap.WarnLevel, entries[0].Level)
+					fields := entries[0].ContextMap()
+					if p.remote == "" {
+						require.NotContains(t, fields, "remote")
+					} else {
+						require.Equal(t, p.remote, fields["remote"])
+					}
+				})
 			}
 		})
 	}

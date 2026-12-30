@@ -19,6 +19,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -26,9 +27,12 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/crypto/bcrypt"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 
 	"go.etcd.io/etcd/api/v3/authpb"
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
@@ -855,6 +859,47 @@ func TestAuthInfoFromCtx(t *testing.T) {
 	ai, err = as.AuthInfoFromCtx(ctx)
 	require.NoError(t, err)
 	require.Equal(t, "foo", ai.Username)
+}
+
+func TestAuthInfoFromCtxInvalidTokenRemote(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	tp, err := NewTokenProvider(zap.NewNop(), tokenTypeSimple, dummyIndexWaiter, simpleTokenTTLDefault)
+	require.NoError(t, err)
+	as := NewAuthStore(zap.New(core), newBackendMock(), tp, bcrypt.MinCost)
+	defer as.Close()
+	require.NoError(t, enableAuthAndCreateRoot(as))
+
+	const token = "Invalid Token"
+	ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(rpctypes.TokenFieldNameGRPC, token))
+	addr := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 12345}
+	for _, tc := range []struct {
+		name   string
+		ctx    context.Context
+		remote string
+	}{
+		{name: "with peer", ctx: peer.NewContext(ctx, &peer.Peer{Addr: addr}), remote: "192.0.2.1:12345"},
+		{name: "without peer", ctx: ctx},
+		{name: "nil peer", ctx: peer.NewContext(ctx, nil)},
+		{name: "nil address", ctx: peer.NewContext(ctx, &peer.Peer{})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ai, err := as.AuthInfoFromCtx(tc.ctx)
+			require.Nil(t, ai)
+			require.Same(t, ErrInvalidAuthToken, err)
+
+			entries := logs.TakeAll()
+			require.Len(t, entries, 1)
+			require.Equal(t, "invalid auth token", entries[0].Message)
+			require.Equal(t, zap.WarnLevel, entries[0].Level)
+			fields := entries[0].ContextMap()
+			require.Equal(t, redactToken(token), fields["token-fingerprint"])
+			if tc.remote == "" {
+				require.NotContains(t, fields, "remote")
+			} else {
+				require.Equal(t, tc.remote, fields["remote"])
+			}
+		})
+	}
 }
 
 func TestAuthDisable(t *testing.T) {
