@@ -438,11 +438,12 @@ func (lkv *leasingKV) revokeLeaseKvs(ctx context.Context, kvs []*mvccpb.KeyValue
 		if rev := kv.CreateRevision; rev > maxLeaseRev {
 			maxLeaseRev = rev
 		}
-		if v3.LeaseID(kv.Lease) == lkv.leaseID() {
-			// don't revoke own keys
+		key := strings.TrimPrefix(string(kv.Key), lkv.pfx)
+		// A failed write may evict the cached key without removing its lease.
+		// Skip our own lease only if the next transaction guard can accept it.
+		if v3.LeaseID(kv.Lease) == lkv.leaseID() && lkv.leases.Rev(key) >= kv.CreateRevision {
 			continue
 		}
-		key := strings.TrimPrefix(string(kv.Key), lkv.pfx)
 		if _, err := lkv.revoke(ctx, key, v3.OpGet(key)); err != nil {
 			return 0, err
 		}
