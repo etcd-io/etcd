@@ -20,6 +20,7 @@ import (
 	errorspkg "errors"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -37,6 +38,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
+	"go.uber.org/zap/zaptest/observer"
+	"golang.org/x/crypto/bcrypt"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
 
@@ -59,6 +63,7 @@ import (
 	apply2 "go.etcd.io/etcd/server/v3/etcdserver/apply"
 	"go.etcd.io/etcd/server/v3/etcdserver/cindex"
 	"go.etcd.io/etcd/server/v3/etcdserver/errors"
+	"go.etcd.io/etcd/server/v3/etcdserver/read"
 	"go.etcd.io/etcd/server/v3/features"
 	"go.etcd.io/etcd/server/v3/lease"
 	"go.etcd.io/etcd/server/v3/mock/mockstorage"
@@ -71,6 +76,100 @@ import (
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 )
+
+func TestAuthenticateInvalidCredentialsRemote(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	lg := zap.New(core)
+	be, _ := betesting.NewDefaultTmpBackend(t)
+	defer betesting.Close(t, be)
+	tp, err := auth.NewTokenProvider(lg, "", nil, 0)
+	require.NoError(t, err)
+	as := auth.NewAuthStore(lg, schema.NewAuthBackend(lg, be), tp, bcrypt.MinCost)
+	defer as.Close()
+	_, err = as.UserAdd(&pb.AuthUserAddRequest{Name: "root", Password: "correct-password"})
+	require.NoError(t, err)
+	_, err = as.RoleAdd(&pb.AuthRoleAddRequest{Name: "root"})
+	require.NoError(t, err)
+	_, err = as.UserGrantRole(&pb.AuthUserGrantRoleRequest{User: "root", Role: "root"})
+	require.NoError(t, err)
+	require.NoError(t, as.AuthEnable())
+
+	s := &EtcdServer{
+		lgMu:              new(sync.RWMutex),
+		lg:                lg,
+		authStore:         as,
+		leaderChanged:     notify.NewNotifier(),
+		firstCommitInTerm: notify.NewNotifier(),
+		reqIDGen:          idutil.NewGenerator(0, time.Time{}),
+		stopping:          make(chan struct{}),
+	}
+	s.read = read.NewRead(s, &authenticateReadRaft{readStateC: make(chan raft.ReadState, 1)})
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		s.read.LinearizableReadLoop()
+	}()
+	defer func() {
+		close(s.stopping)
+		<-readDone
+	}()
+
+	addr := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 12345}
+	for _, tc := range []struct {
+		name string
+		user string
+	}{
+		{name: "wrong password", user: "root"},
+		{name: "unknown user", user: "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, p := range []struct {
+				name   string
+				ctx    context.Context
+				remote string
+			}{
+				{name: "with peer", ctx: peer.NewContext(t.Context(), &peer.Peer{Addr: addr}), remote: "192.0.2.1:12345"},
+				{name: "without peer", ctx: t.Context()},
+				{name: "nil peer", ctx: peer.NewContext(t.Context(), nil)},
+				{name: "nil address", ctx: peer.NewContext(t.Context(), &peer.Peer{})},
+			} {
+				t.Run(p.name, func(t *testing.T) {
+					resp, err := s.Authenticate(p.ctx, &pb.AuthenticateRequest{Name: tc.user, Password: "wrong-password"})
+					require.Nil(t, resp)
+					require.Same(t, auth.ErrAuthFailed, err)
+
+					entries := logs.TakeAll()
+					require.Len(t, entries, 1)
+					require.Equal(t, "invalid authentication was requested", entries[0].Message)
+					require.Equal(t, zap.WarnLevel, entries[0].Level)
+					fields := entries[0].ContextMap()
+					require.Equal(t, tc.user, fields["user"])
+					require.Equal(t, auth.ErrAuthFailed.Error(), fields["error"])
+					if p.remote == "" {
+						require.NotContains(t, fields, "remote")
+					} else {
+						require.Equal(t, p.remote, fields["remote"])
+					}
+				})
+			}
+		})
+	}
+}
+
+type authenticateReadRaft struct {
+	readStateC chan raft.ReadState
+}
+
+func (r *authenticateReadRaft) ReadState() <-chan raft.ReadState { return r.readStateC }
+
+func (r *authenticateReadRaft) ReadIndex(ctx context.Context, rctx []byte) error {
+	select {
+	case r.readStateC <- raft.ReadState{RequestCtx: rctx}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
 // TestApplyRepeat tests that server handles repeat raft messages gracefully
 func TestApplyRepeat(t *testing.T) {

@@ -1053,6 +1053,13 @@ func (as *authStore) AuthInfoFromTLS(ctx context.Context) (ai *AuthInfo) {
 	return ai
 }
 
+func remoteAddrField(ctx context.Context) zap.Field {
+	if p, ok := peer.FromContext(ctx); ok && p != nil && p.Addr != nil {
+		return zap.String("remote", p.Addr.String())
+	}
+	return zap.Skip()
+}
+
 func (as *authStore) AuthInfoFromCtx(ctx context.Context) (*AuthInfo, error) {
 	if !as.IsAuthEnabled() {
 		return nil, nil
@@ -1076,7 +1083,7 @@ func (as *authStore) AuthInfoFromCtx(ctx context.Context) (*AuthInfo, error) {
 	authInfo, uok := as.authInfoFromToken(ctx, token)
 	if !uok {
 		tokenFingerprint := redactToken(token)
-		as.lg.Warn("invalid auth token", zap.String("token-fingerprint", tokenFingerprint))
+		as.lg.Warn("invalid auth token", zap.String("token-fingerprint", tokenFingerprint), remoteAddrField(ctx))
 		return nil, ErrInvalidAuthToken
 	}
 
