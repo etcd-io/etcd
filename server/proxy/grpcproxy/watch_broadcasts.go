@@ -51,7 +51,7 @@ func newWatchBroadcasts(wp *watchProxy) *watchBroadcasts {
 }
 
 func (wbs *watchBroadcasts) coalesce(wb *watchBroadcast) {
-	if wb.size() >= maxCoalesceReceivers {
+	if wb.exclusive || wb.size() >= maxCoalesceReceivers {
 		return
 	}
 	wbs.mu.Lock()
@@ -85,9 +85,9 @@ func (wbs *watchBroadcasts) coalesce(wb *watchBroadcast) {
 func (wbs *watchBroadcasts) add(w *watcher) {
 	wbs.mu.Lock()
 	defer wbs.mu.Unlock()
-	// find fitting bcast
+	// find fitting bcast; prevKV watchers get their own, see watchBroadcast.exclusive
 	for wb := range wbs.bcasts {
-		if wb.add(w) {
+		if !w.wr.prevKV && wb.add(w) {
 			wbs.watchers[w] = wb
 			return
 		}

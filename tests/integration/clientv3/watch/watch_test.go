@@ -32,6 +32,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/testing/protocmp"
 
+	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	mvccpb "go.etcd.io/etcd/api/v3/mvccpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	"go.etcd.io/etcd/api/v3/version"
@@ -602,6 +603,81 @@ func TestWatchPrevKVCompactedTxn(t *testing.T) {
 	require.ErrorIs(t, wresp.Err(), rpctypes.ErrCompacted)
 	require.Equal(t, int64(4), wresp.CompactRevision)
 	require.Empty(t, wresp.Events)
+}
+
+// Filtered out events don't need a prevKV.
+func TestWatchPrevKVCompactedFilter(t *testing.T) {
+	integration.BeforeTest(t)
+
+	clus := integration.NewCluster(t, &integration.ClusterConfig{Size: 1})
+	defer clus.Terminate(t)
+
+	cli := clus.RandClient()
+	for _, v := range []string{"v1", "v2"} { // rev 2, 3
+		_, err := cli.Put(t.Context(), "foo", v)
+		require.NoError(t, err)
+	}
+	_, err := cli.Delete(t.Context(), "foo") // rev 4
+	require.NoError(t, err)
+	_, err = cli.Compact(t.Context(), 3)
+	require.NoError(t, err)
+
+	// the put at rev 3 needs the compacted rev 2 but is filtered out
+	wresp := <-cli.Watch(t.Context(), "foo", clientv3.WithRev(3), clientv3.WithPrevKV(), clientv3.WithFilterPut())
+	require.NoError(t, wresp.Err())
+	require.Len(t, wresp.Events, 1)
+	require.Equal(t, mvccpb.DELETE, wresp.Events[0].Type)
+	require.Equal(t, "v2", string(wresp.Events[0].PrevKv.Value))
+}
+
+// A prevKV watch canceled for compaction doesn't affect another prevKV watch
+// on the same key that starts after the compacted prevKV.
+func TestWatchPrevKVCompactedSameKey(t *testing.T) {
+	integration.BeforeTest(t)
+
+	clus := integration.NewCluster(t, &integration.ClusterConfig{Size: 1})
+	defer clus.Terminate(t)
+
+	cli := clus.RandClient()
+	for _, v := range []string{"v1", "v2", "v3", "v4"} { // rev 2, 3, 4, 5
+		_, err := cli.Put(t.Context(), "foo", v)
+		require.NoError(t, err)
+	}
+	_, err := cli.Compact(t.Context(), 3)
+	require.NoError(t, err)
+
+	ws, err := integration.ToGRPC(cli).Watch.Watch(t.Context())
+	require.NoError(t, err)
+	for _, rev := range []int64{3, 5} {
+		require.NoError(t, ws.Send(&pb.WatchRequest{RequestUnion: &pb.WatchRequest_CreateRequest{
+			CreateRequest: &pb.WatchCreateRequest{Key: []byte("foo"), StartRevision: rev, PrevKv: true},
+		}}))
+	}
+
+	var created []int64
+	var canceled *pb.WatchResponse
+	var events []*mvccpb.Event
+	for canceled == nil || events == nil {
+		wresp, err := ws.Recv()
+		require.NoError(t, err)
+		switch {
+		case wresp.Created:
+			created = append(created, wresp.WatchId)
+		case wresp.Canceled:
+			require.Nil(t, canceled, "unexpected cancel %v", wresp)
+			canceled = wresp
+		default:
+			require.Nil(t, events, "unexpected events %v", wresp)
+			require.Len(t, created, 2)
+			events = wresp.Events
+			require.Equal(t, created[1], wresp.WatchId)
+		}
+	}
+	require.Equal(t, created[0], canceled.WatchId)
+	require.Equal(t, int64(4), canceled.CompactRevision)
+	require.Len(t, events, 1)
+	require.Equal(t, int64(5), events[0].Kv.ModRevision)
+	require.Equal(t, "v3", string(events[0].PrevKv.Value))
 }
 
 func TestWatchWithProgressNotify2(t *testing.T)       { testWatchWithProgressNotify(t, true) }

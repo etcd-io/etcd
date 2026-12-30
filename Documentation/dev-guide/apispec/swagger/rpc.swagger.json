@@ -2956,7 +2956,7 @@
         },
         "prev_kv": {
           "type": "boolean",
-          "description": "If prev_kv is set, created watcher gets the previous KV before the event happens.\nIf the previous KV is already compacted, nothing will be returned."
+          "description": "If prev_kv is set, created watcher gets the previous KV before the event happens.\nIf the previous KV is already compacted, the watcher is canceled with\ncompact_revision set to the revision it can be recreated from."
         },
         "watch_id": {
           "type": "string",

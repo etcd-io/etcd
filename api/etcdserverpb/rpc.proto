@@ -807,7 +807,8 @@ message WatchCreateRequest {
   repeated FilterType filters = 5 [(versionpb.etcd_version_field)="3.1"];
 
   // If prev_kv is set, created watcher gets the previous KV before the event happens.
-  // If the previous KV is already compacted, nothing will be returned.
+  // If the previous KV is already compacted, the watcher is canceled with
+  // compact_revision set to the revision it can be recreated from.
   bool prev_kv = 6 [(versionpb.etcd_version_field)="3.1"];
 
   // If watch_id is provided and non-zero, it will be assigned to this watcher.

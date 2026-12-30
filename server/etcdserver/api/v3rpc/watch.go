@@ -440,8 +440,11 @@ func (sws *serverWatchStream) sendLoop() {
 	ids := make(map[mvcc.WatchID]struct{})
 	// watch responses pending on a watch id creation message
 	pending := make(map[mvcc.WatchID][]*pb.WatchResponse)
-	// watch ids canceled because the prevKV they need was compacted
-	compacted := make(map[mvcc.WatchID]struct{})
+	// watch ids canceled because the prevKV they need was compacted, mapped to
+	// the last received response that may still belong to the canceled watch
+	compacted := make(map[mvcc.WatchID]int64)
+	// number of responses received from the watch stream
+	var received int64
 
 	interval := GetProgressReportInterval()
 	progressTicker := time.NewTicker(interval)
@@ -468,10 +471,15 @@ func (sws *serverWatchStream) sendLoop() {
 
 			start := time.Now()
 
-			if _, ok := compacted[wresp.WatchID]; ok {
-				// already canceled, drop whatever was still queued for it
-				mvcc.ReportEventReceived(len(wresp.Events))
-				continue
+			received++
+			if last, ok := compacted[wresp.WatchID]; ok {
+				if received <= last {
+					// queued before the cancel, drop it
+					mvcc.ReportEventReceived(len(wresp.Events))
+					continue
+				}
+				// the id was reused by a new watch
+				delete(compacted, wresp.WatchID)
 			}
 
 			// TODO(fuweid): do we still need copy here?
@@ -502,7 +510,9 @@ func (sws *serverWatchStream) sendLoop() {
 				evs, events = nil, nil
 				wresp.CompactRevision = prevKVCompactRev
 				sws.cancelWatch(wresp.WatchID)
-				compacted[wresp.WatchID] = struct{}{}
+				// nothing more is queued for the watch once it is canceled, so
+				// only responses already in the channel can still belong to it
+				compacted[wresp.WatchID] = received + int64(len(sws.watchStream.Chan()))
 			}
 
 			canceled := wresp.CompactRevision != 0
@@ -549,6 +559,12 @@ func (sws *serverWatchStream) sendLoop() {
 				return
 			}
 
+			if canceled {
+				// the watch gets no more responses, so a new watch reusing its
+				// id is buffered until it is created
+				delete(ids, wresp.WatchID)
+			}
+
 			sws.mu.Lock()
 			if len(evs) > 0 && sws.progress[wresp.WatchID] {
 				// elide next progress update if sent a key update
@@ -585,11 +601,6 @@ func (sws *serverWatchStream) sendLoop() {
 				continue
 			}
 			if c.Created {
-				// a known id being created again was reused by the client; an
-				// unknown one may have been canceled before it was announced
-				if _, ok := ids[wid]; ok {
-					delete(compacted, wid)
-				}
 				// flush buffered events
 				ids[wid] = struct{}{}
 				for _, v := range pending[wid] {
@@ -602,6 +613,10 @@ func (sws *serverWatchStream) sendLoop() {
 							streamFailures.WithLabelValues("send", "watch").Inc()
 						}
 						return
+					}
+					if v.Canceled {
+						// canceled before it was announced
+						delete(ids, wid)
 					}
 				}
 				delete(pending, wid)
@@ -620,6 +635,11 @@ func (sws *serverWatchStream) sendLoop() {
 				sws.progress[id] = true
 			}
 			sws.mu.Unlock()
+			for id, last := range compacted {
+				if last <= received {
+					delete(compacted, id)
+				}
+			}
 			watchSendLoopProgressDuration.Observe(time.Since(start).Seconds())
 
 		case <-sws.closec:

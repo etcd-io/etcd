@@ -39,6 +39,8 @@ type watcher struct {
 	filters  []mvcc.FilterFunc
 	progress bool
 	prevKV   bool
+	// filterTypes are the create request filters that filters is built from.
+	filterTypes []pb.WatchCreateRequest_FilterType
 
 	// id is the id returned to the client on its watch stream.
 	id int64

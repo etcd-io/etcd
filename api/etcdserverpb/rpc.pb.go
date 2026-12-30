@@ -2127,7 +2127,8 @@ type WatchCreateRequest struct {
 	// filters filter the events at server side before it sends back to the watcher.
 	Filters []WatchCreateRequest_FilterType `protobuf:"varint,5,rep,packed,name=filters,proto3,enum=etcdserverpb.WatchCreateRequest_FilterType" json:"filters,omitempty"`
 	// If prev_kv is set, created watcher gets the previous KV before the event happens.
-	// If the previous KV is already compacted, nothing will be returned.
+	// If the previous KV is already compacted, the watcher is canceled with
+	// compact_revision set to the revision it can be recreated from.
 	PrevKv bool `protobuf:"varint,6,opt,name=prev_kv,json=prevKv,proto3" json:"prev_kv,omitempty"`
 	// If watch_id is provided and non-zero, it will be assigned to this watcher.
 	// Since creating a watcher in etcd is not a synchronous operation,

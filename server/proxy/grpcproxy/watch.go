@@ -266,10 +266,11 @@ func (wps *watchProxyStream) recvLoop() error {
 				id:  wps.nextWatcherID,
 				wps: wps,
 
-				nextrev:  cr.StartRevision,
-				progress: cr.ProgressNotify,
-				prevKV:   cr.PrevKv,
-				filters:  v3rpc.FiltersFromRequest(cr),
+				nextrev:     cr.StartRevision,
+				progress:    cr.ProgressNotify,
+				prevKV:      cr.PrevKv,
+				filters:     v3rpc.FiltersFromRequest(cr),
+				filterTypes: cr.Filters,
 			}
 			if !w.wr.valid() {
 				w.post(&pb.WatchResponse{
