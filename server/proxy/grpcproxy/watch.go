@@ -262,14 +262,15 @@ func (wps *watchProxyStream) recvLoop() error {
 
 			wps.mu.Lock()
 			w := &watcher{
-				wr:  watchRange{string(cr.Key), string(cr.RangeEnd)},
+				wr:  watchRange{string(cr.Key), string(cr.RangeEnd), cr.PrevKv},
 				id:  wps.nextWatcherID,
 				wps: wps,
 
-				nextrev:  cr.StartRevision,
-				progress: cr.ProgressNotify,
-				prevKV:   cr.PrevKv,
-				filters:  v3rpc.FiltersFromRequest(cr),
+				nextrev:     cr.StartRevision,
+				progress:    cr.ProgressNotify,
+				prevKV:      cr.PrevKv,
+				filters:     v3rpc.FiltersFromRequest(cr),
+				filterTypes: cr.Filters,
 			}
 			if !w.wr.valid() {
 				w.post(&pb.WatchResponse{

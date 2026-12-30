@@ -39,6 +39,10 @@ type watchBroadcast struct {
 	receivers map[*watcher]struct{}
 	// responses counts the number of responses
 	responses int
+	// exclusive is set for prevKV watchers. The server cancels a prevKV watch
+	// once an event's previous KV is compacted, so the upstream watch must use
+	// the watcher's own start revision and filters and can't be shared.
+	exclusive bool
 	lg        *zap.Logger
 }
 
@@ -49,6 +53,7 @@ func newWatchBroadcast(lg *zap.Logger, wp *watchProxy, w *watcher, update func(*
 		nextrev:   w.nextrev,
 		receivers: make(map[*watcher]struct{}),
 		donec:     make(chan struct{}),
+		exclusive: w.wr.prevKV,
 		lg:        lg,
 	}
 	wb.add(w)
@@ -59,8 +64,18 @@ func newWatchBroadcast(lg *zap.Logger, wp *watchProxy, w *watcher, update func(*
 			clientv3.WithRange(w.wr.end),
 			clientv3.WithProgressNotify(),
 			clientv3.WithRev(wb.nextrev),
-			clientv3.WithPrevKV(),
 			clientv3.WithCreatedNotify(),
+		}
+		if w.wr.prevKV {
+			opts = append(opts, clientv3.WithPrevKV())
+			for _, ft := range w.filterTypes {
+				switch ft {
+				case pb.WatchCreateRequest_NOPUT:
+					opts = append(opts, clientv3.WithFilterPut())
+				case pb.WatchCreateRequest_NODELETE:
+					opts = append(opts, clientv3.WithFilterDelete())
+				}
+			}
 		}
 
 		cctx = withClientAuthToken(cctx, w.wps.stream.Context())

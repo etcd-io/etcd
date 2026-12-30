@@ -337,9 +337,11 @@ func (sws *serverWatchStream) recvLoop() error {
 				attribute.Bool("fragment", creq.Fragment),
 			))
 
+			// Hold sws.mu across Watch so sendLoop cannot observe the
+			// watcher's first response before its options are recorded.
+			sws.mu.Lock()
 			id, err := sws.watchStream.Watch(ctx, mvcc.WatchID(creq.WatchId), creq.Key, creq.RangeEnd, creq.StartRevision, filters...)
 			if err == nil {
-				sws.mu.Lock()
 				if creq.ProgressNotify {
 					sws.progress[id] = true
 				}
@@ -349,10 +351,10 @@ func (sws *serverWatchStream) recvLoop() error {
 				if creq.Fragment {
 					sws.fragment[id] = true
 				}
-				sws.mu.Unlock()
 			} else {
 				id = clientv3.InvalidWatchID
 			}
+			sws.mu.Unlock()
 
 			wr := &pb.WatchResponse{
 				Header:   sws.newResponseHeader(sws.watchStream.Rev()),
@@ -408,11 +410,43 @@ func (sws *serverWatchStream) recvLoop() error {
 	}
 }
 
+// rangePrevKV returns the previous version of the key in ev. If it has
+// already been compacted, the compact revision is returned instead so the
+// watch can be canceled rather than sending the event without prevKV.
+func (sws *serverWatchStream) rangePrevKV(ev *mvccpb.Event) (*mvccpb.KeyValue, int64) {
+	txn := sws.watchable.Read(mvcc.ConcurrentReadTxMode, traceutil.TODO())
+	defer txn.End()
+	r, err := txn.Range(context.TODO(), ev.Kv.Key, nil, mvcc.RangeOptions{Rev: ev.Kv.ModRevision - 1})
+	if errors.Is(err, mvcc.ErrCompacted) {
+		return nil, txn.FirstRev() + 1
+	}
+	if err != nil || len(r.KVs) == 0 {
+		return nil, 0
+	}
+	return r.KVs[0], 0
+}
+
+func (sws *serverWatchStream) cancelWatch(id mvcc.WatchID) {
+	if err := sws.watchStream.Cancel(id); err != nil {
+		sws.lg.Debug("failed to cancel watcher", zap.Int64("watch-id", int64(id)), zap.Error(err))
+	}
+	sws.mu.Lock()
+	delete(sws.progress, id)
+	delete(sws.prevKV, id)
+	delete(sws.fragment, id)
+	sws.mu.Unlock()
+}
+
 func (sws *serverWatchStream) sendLoop() {
 	// watch ids that are currently active
 	ids := make(map[mvcc.WatchID]struct{})
 	// watch responses pending on a watch id creation message
 	pending := make(map[mvcc.WatchID][]*pb.WatchResponse)
+	// watch ids canceled because the prevKV they need was compacted, mapped to
+	// the last received response that may still belong to the canceled watch
+	compacted := make(map[mvcc.WatchID]int64)
+	// number of responses received from the watch stream
+	var received int64
 
 	interval := GetProgressReportInterval()
 	progressTicker := time.NewTicker(interval)
@@ -439,21 +473,48 @@ func (sws *serverWatchStream) sendLoop() {
 
 			start := time.Now()
 
+			received++
+			if last, ok := compacted[wresp.WatchID]; ok {
+				if received <= last {
+					// queued before the cancel, drop it
+					mvcc.ReportEventReceived(len(wresp.Events))
+					continue
+				}
+				// the id was reused by a new watch
+				delete(compacted, wresp.WatchID)
+			}
+
 			// TODO(fuweid): do we still need copy here?
 			evs := wresp.Events
 			events := make([]*mvccpb.Event, len(evs))
 			sws.mu.RLock()
 			needPrevKV := sws.prevKV[wresp.WatchID]
 			sws.mu.RUnlock()
+			var prevKVCompactRev int64
 			for i := range evs {
 				events[i] = evs[i]
 				if needPrevKV && !IsCreateEvent(evs[i]) {
-					opt := mvcc.RangeOptions{Rev: evs[i].Kv.ModRevision - 1}
-					r, err := sws.watchable.Range(context.TODO(), evs[i].Kv.Key, nil, opt)
-					if err == nil && len(r.KVs) != 0 {
-						events[i].PrevKv = r.KVs[0]
+					prevKV, compactRev := sws.rangePrevKV(evs[i])
+					if compactRev != 0 {
+						prevKVCompactRev = compactRev
+						break
+					}
+					if prevKV != nil {
+						events[i].PrevKv = prevKV
 					}
 				}
+			}
+
+			if prevKVCompactRev != 0 {
+				// like a regular compacted watch, the cancel response carries
+				// no events, so a revision is never delivered partially
+				mvcc.ReportEventReceived(len(evs))
+				evs, events = nil, nil
+				wresp.CompactRevision = prevKVCompactRev
+				sws.cancelWatch(wresp.WatchID)
+				// nothing more is queued for the watch once it is canceled, so
+				// only responses already in the channel can still belong to it
+				compacted[wresp.WatchID] = received + int64(len(sws.watchStream.Chan()))
 			}
 
 			canceled := wresp.CompactRevision != 0
@@ -498,6 +559,12 @@ func (sws *serverWatchStream) sendLoop() {
 					streamFailures.WithLabelValues("send", "watch").Inc()
 				}
 				return
+			}
+
+			if canceled {
+				// the watch gets no more responses, so a new watch reusing its
+				// id is buffered until it is created
+				delete(ids, wresp.WatchID)
 			}
 
 			sws.mu.Lock()
@@ -549,6 +616,10 @@ func (sws *serverWatchStream) sendLoop() {
 						}
 						return
 					}
+					if v.Canceled {
+						// canceled before it was announced
+						delete(ids, wid)
+					}
 				}
 				delete(pending, wid)
 			}
@@ -566,6 +637,11 @@ func (sws *serverWatchStream) sendLoop() {
 				sws.progress[id] = true
 			}
 			sws.mu.Unlock()
+			for id, last := range compacted {
+				if last <= received {
+					delete(compacted, id)
+				}
+			}
 			watchSendLoopProgressDuration.Observe(time.Since(start).Seconds())
 
 		case <-sws.closec:

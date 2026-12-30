@@ -537,8 +537,8 @@ func WithFilterDelete() OpOption {
 	return func(op *Op) { op.filterDelete = true }
 }
 
-// WithPrevKV gets the previous key-value pair before the event happens. If the previous KV is already compacted,
-// nothing will be returned.
+// WithPrevKV gets the previous key-value pair before the event happens. For a watch, if the previous KV is
+// already compacted, the watch is canceled with ErrCompacted and CompactRevision is the revision to restart from.
 func WithPrevKV() OpOption {
 	return func(op *Op) {
 		op.prevKV = true
