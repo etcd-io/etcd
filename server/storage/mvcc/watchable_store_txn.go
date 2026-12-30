@@ -41,8 +41,8 @@ func (tw *watchableStoreTxnWrite) End() {
 	// end write txn under watchable store lock so the updates are visible
 	// when asynchronous event posting checks the current store revision
 	tw.s.mu.Lock()
-	tw.s.notify(rev, evs)
 	tw.TxnWrite.End()
+	tw.s.notify(rev, evs)
 	tw.s.mu.Unlock()
 }
 
