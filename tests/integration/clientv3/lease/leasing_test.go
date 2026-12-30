@@ -1803,3 +1803,31 @@ func waitForExpireAck(t *testing.T, kv clientv3.KV) {
 	}
 	t.Fatalf("waited too long to acknlowedge lease expiration")
 }
+
+func TestLeasingDeleteFromKeyOtherClient(t *testing.T) {
+	integration.BeforeTest(t)
+	clus := integration.NewCluster(t, &integration.ClusterConfig{Size: 1})
+	defer clus.Terminate(t)
+
+	// The prefix sorts before the deleted range, so no leasing key is deleted.
+	lkv1, closeLKV1, err := leasing.NewKV(clus.Client(0), "0/")
+	require.NoError(t, err)
+	defer closeLKV1()
+	lkv2, closeLKV2, err := leasing.NewKV(clus.Client(0), "0/")
+	require.NoError(t, err)
+	defer closeLKV2()
+
+	_, err = clus.Client(0).Put(t.Context(), "b", "1")
+	require.NoError(t, err)
+	_, err = lkv1.Get(t.Context(), "b") // lkv1 caches "b"
+	require.NoError(t, err)
+
+	resp, err := lkv2.Delete(t.Context(), "a", clientv3.WithFromKey())
+	require.NoError(t, err)
+	require.Equal(t, int64(1), resp.Deleted)
+
+	time.Sleep(time.Second)
+	got, err := lkv1.Get(t.Context(), "b")
+	require.NoError(t, err)
+	require.Empty(t, got.Kvs)
+}

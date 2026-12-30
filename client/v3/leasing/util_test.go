@@ -173,3 +173,12 @@ func countProtobufFields(v any) int {
 	}
 	return count
 }
+
+func TestLeaseRangeEnd(t *testing.T) {
+	t.Run("open ended range uses the end of the leasing prefix", func(t *testing.T) {
+		require.Equal(t, v3.GetPrefixRangeEnd("0/"), leaseRangeEnd("0/", "\x00"))
+	})
+	t.Run("finite range is prefixed as-is", func(t *testing.T) {
+		require.Equal(t, "0/b", leaseRangeEnd("0/", "b"))
+	})
+}
