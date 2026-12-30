@@ -16,11 +16,14 @@ package clientv3
 
 import (
 	"context"
+	"io"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
@@ -203,4 +206,214 @@ func TestServeSubstreamLogsSlowConsumer(t *testing.T) {
 		t.Fatal("timed out waiting for serveSubstream shutdown")
 	}
 	w.wg.Wait()
+}
+
+type mockWatchClient struct {
+	mu      sync.Mutex
+	streams []*mockWatchStream
+	onSend  func(key string)
+	nextID  int64
+}
+
+func (m *mockWatchClient) Watch(ctx context.Context, _ ...grpc.CallOption) (pb.Watch_WatchClient, error) {
+	s := &mockWatchStream{
+		ctx:    ctx,
+		reqCh:  make(chan *pb.WatchRequest, 16),
+		resCh:  make(chan *pb.WatchResponse, 16),
+		onSend: m.onSend,
+		owner:  m,
+	}
+	m.mu.Lock()
+	m.streams = append(m.streams, s)
+	m.mu.Unlock()
+	go s.serve()
+	return s, nil
+}
+
+type mockWatchStream struct {
+	ctx    context.Context
+	reqCh  chan *pb.WatchRequest
+	resCh  chan *pb.WatchResponse
+	onSend func(key string)
+	owner  *mockWatchClient
+}
+
+func (s *mockWatchStream) serve() {
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case req := <-s.reqCh:
+			cr := req.GetCreateRequest()
+			if cr == nil {
+				continue
+			}
+			switch string(cr.Key) {
+			case "denied":
+				s.resCh <- &pb.WatchResponse{
+					Header:       &pb.ResponseHeader{Revision: 1},
+					WatchId:      InvalidWatchID,
+					Created:      true,
+					Canceled:     true,
+					CancelReason: "etcdserver: permission denied",
+				}
+			default:
+				s.owner.mu.Lock()
+				id := s.owner.nextID
+				s.owner.nextID++
+				s.owner.mu.Unlock()
+				s.resCh <- &pb.WatchResponse{
+					Header:  &pb.ResponseHeader{Revision: 1},
+					WatchId: id,
+					Created: true,
+				}
+			}
+		}
+	}
+}
+
+func (s *mockWatchStream) Send(req *pb.WatchRequest) error {
+	if cr := req.GetCreateRequest(); cr != nil && s.onSend != nil {
+		s.onSend(string(cr.Key))
+	}
+	select {
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	case s.reqCh <- req:
+		return nil
+	}
+}
+
+func (s *mockWatchStream) Recv() (*pb.WatchResponse, error) {
+	select {
+	case <-s.ctx.Done():
+		return nil, io.EOF
+	case resp := <-s.resCh:
+		return resp, nil
+	}
+}
+
+func (s *mockWatchStream) Header() (metadata.MD, error) { return nil, nil }
+func (s *mockWatchStream) Trailer() metadata.MD         { return nil }
+func (s *mockWatchStream) CloseSend() error             { return nil }
+func (s *mockWatchStream) Context() context.Context     { return s.ctx }
+func (s *mockWatchStream) SendMsg(any) error            { return nil }
+func (s *mockWatchStream) RecvMsg(any) error            { return nil }
+
+func TestWatchAddSubstreamRejectedDoesNotDeadlockClose(t *testing.T) {
+	c := &Client{}
+	c.lg.Store(zap.NewNop())
+
+	for attempt := 0; attempt < 64; attempt++ {
+		var wA *watcher
+		closeDone := make(chan error, 1)
+		closeStarted := make(chan struct{})
+		var closeOnce sync.Once
+
+		mcA := &mockWatchClient{
+			onSend: func(key string) {
+				if key == "trigger-close" {
+					closeOnce.Do(func() {
+						go func() {
+							close(closeStarted)
+							closeDone <- wA.Close()
+						}()
+						<-closeStarted
+						time.Sleep(2 * time.Millisecond)
+					})
+				}
+			},
+		}
+		wA = NewWatchFromWatchClient(mcA, c).(*watcher)
+
+		ctx1, cancel1 := context.WithCancel(t.Context())
+		_ = wA.Watch(ctx1, "ok")
+
+		var streamA *watchGRPCStream
+		require.Eventually(t, func() bool {
+			wA.mu.Lock()
+			defer wA.mu.Unlock()
+			for _, s := range wA.streams {
+				streamA = s
+				return true
+			}
+			return false
+		}, time.Second, time.Millisecond)
+
+		ctx2, cancel2 := context.WithCancel(t.Context())
+		ctx3, cancel3 := context.WithCancel(t.Context())
+		go func() { _ = wA.Watch(ctx2, "denied") }()
+		go func() { _ = wA.Watch(ctx3, "trigger-close") }()
+
+		select {
+		case <-closeStarted:
+		case <-time.After(50 * time.Millisecond):
+			closeOnce.Do(func() { go func() { closeDone <- wA.Close() }() })
+		}
+
+		select {
+		case <-closeDone:
+		case <-time.After(150 * time.Millisecond):
+			// Drain leaked closingc send so the test exits instead of hanging.
+			if streamA != nil {
+				select {
+				case <-streamA.closingc:
+				case <-time.After(200 * time.Millisecond):
+				}
+			}
+			select {
+			case <-closeDone:
+			case <-time.After(500 * time.Millisecond):
+			}
+			cancel1()
+			cancel2()
+			cancel3()
+			t.Fatalf("Watcher.Close deadlocked on attempt %d after rejected watch", attempt)
+		}
+		cancel1()
+		cancel2()
+		cancel3()
+	}
+}
+
+func TestWatchAddSubstreamRejectedDoesNotPoisonSibling(t *testing.T) {
+	c := &Client{}
+	c.lg.Store(zap.NewNop())
+	mc := &mockWatchClient{}
+	w := NewWatchFromWatchClient(mc, c).(*watcher)
+	defer w.Close()
+
+	siblingCtx, siblingCancel := context.WithCancel(t.Context())
+	defer siblingCancel()
+	siblingCh := w.Watch(siblingCtx, "ok")
+	require.Eventually(t, func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		for _, s := range w.streams {
+			return len(s.substreams) == 1
+		}
+		return false
+	}, time.Second, time.Millisecond)
+
+	deniedCh := w.Watch(t.Context(), "denied")
+	deniedResp := <-deniedCh
+	require.True(t, deniedResp.Canceled)
+	require.ErrorContains(t, deniedResp.Err(), "permission denied")
+
+	w.mu.Lock()
+	for _, s := range w.streams {
+		require.NoError(t, s.closeErr)
+	}
+	w.mu.Unlock()
+
+	// Closing the healthy sibling must not inherit the rejected watcher's error.
+	siblingCancel()
+	select {
+	case resp, ok := <-siblingCh:
+		if ok {
+			require.NoError(t, resp.Err())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for sibling watch channel to close")
+	}
 }
