@@ -325,7 +325,7 @@ func (d *Demux) resyncLaggingWatchers() {
 
 	for w, nextRev := range d.laggingWatchers {
 		if nextRev < d.minRev {
-			w.Compact(nextRev)
+			w.Compact(d.minRev)
 			delete(d.laggingWatchers, w)
 			continue
 		}
