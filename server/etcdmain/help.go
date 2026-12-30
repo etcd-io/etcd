@@ -89,6 +89,8 @@ Member:
     Maximum number of operations permitted in a transaction.
   --max-request-bytes '1572864'
     Maximum client request size in bytes the server will accept.
+  --max-watchers-per-stream '0'
+    Maximum number of registered watches per gRPC watch stream (0 for unlimited).
   --max-concurrent-streams 'math.MaxUint32'
     Maximum concurrent streams that each client can open at a time.
   --grpc-keepalive-min-time '5s'

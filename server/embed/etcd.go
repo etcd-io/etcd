@@ -237,6 +237,7 @@ func StartEtcd(inCfg *Config) (e *Etcd, err error) {
 		LocalAddress:                      cfg.InferLocalAddr(),
 		ServerFeatureGate:                 cfg.ServerFeatureGate,
 		Metrics:                           cfg.Metrics,
+		MaxWatchersPerStream:              cfg.MaxWatchersPerStream,
 	}
 
 	if srvcfg.EnableDistributedTracing {

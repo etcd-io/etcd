@@ -777,7 +777,7 @@ func TestWatchableKVWatch(t *testing.T) {
 	s := New(zaptest.NewLogger(t), b, &lease.FakeLessor{}, StoreConfig{})
 	defer cleanup(s, b)
 
-	w := s.NewWatchStream()
+	w := s.NewWatchStream(0)
 	defer w.Close()
 
 	wid, _ := w.Watch(t.Context(), 0, []byte("foo"), []byte("fop"), 0)
@@ -847,7 +847,7 @@ func TestWatchableKVWatch(t *testing.T) {
 		testutil.FatalStack(t, "failed to watch the event")
 	}
 
-	w = s.NewWatchStream()
+	w = s.NewWatchStream(0)
 	wid, _ = w.Watch(t.Context(), 0, []byte("foo1"), []byte("foo2"), 3)
 
 	select {

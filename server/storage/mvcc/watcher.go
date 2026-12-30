@@ -30,6 +30,7 @@ var (
 	ErrWatcherNotExist    = errors.New("mvcc: watcher does not exist")
 	ErrEmptyWatcherRange  = errors.New("mvcc: watcher range is empty")
 	ErrWatcherDuplicateID = errors.New("mvcc: duplicate watch ID provided on the WatchStream")
+	ErrTooManyWatchers    = errors.New("mvcc: watcher limit exceeded")
 )
 
 type WatchID int64
@@ -105,10 +106,11 @@ type watchStream struct {
 
 	mu sync.Mutex // guards fields below it
 	// nextID is the ID pre-allocated for next new watcher in this stream
-	nextID   WatchID
-	closed   bool
-	cancels  map[WatchID]cancelFunc
-	watchers map[WatchID]*watcher
+	nextID      WatchID
+	closed      bool
+	cancels     map[WatchID]cancelFunc
+	watchers    map[WatchID]*watcher
+	maxWatchers uint
 }
 
 // Watch creates a new watcher in the stream and returns its WatchID.
@@ -123,6 +125,10 @@ func (ws *watchStream) Watch(ctx context.Context, id WatchID, key, end []byte, s
 	defer ws.mu.Unlock()
 	if ws.closed {
 		return -1, ErrEmptyWatcherRange
+	}
+
+	if ws.maxWatchers > 0 && uint(len(ws.watchers)) >= ws.maxWatchers {
+		return -1, ErrTooManyWatchers
 	}
 
 	if id == clientv3.AutoWatchID {

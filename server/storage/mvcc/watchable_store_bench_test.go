@@ -90,7 +90,7 @@ func benchmarkWatchableStoreWatchPut(b *testing.B, synced bool) {
 		rev = 1
 	}
 
-	w := s.NewWatchStream()
+	w := s.NewWatchStream(0)
 	defer w.Close()
 	watchIDs := make([]WatchID, b.N)
 	for i := range watchIDs {
@@ -134,7 +134,7 @@ func BenchmarkWatchableStoreUnsyncedCancel(b *testing.B) {
 	testValue := []byte("bar")
 	ws.Put(testKey, testValue, lease.NoLease)
 
-	w := ws.NewWatchStream()
+	w := ws.NewWatchStream(0)
 	defer w.Close()
 
 	const k int = 2
@@ -173,7 +173,7 @@ func BenchmarkWatchableStoreSyncedCancel(b *testing.B) {
 	testValue := []byte("bar")
 	s.Put(testKey, testValue, lease.NoLease)
 
-	w := s.NewWatchStream()
+	w := s.NewWatchStream(0)
 	defer w.Close()
 
 	// put 1 million watchers on the same key

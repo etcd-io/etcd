@@ -44,7 +44,7 @@ func TestWatch(t *testing.T) {
 	testValue := []byte("bar")
 	s.Put(testKey, testValue, lease.NoLease)
 
-	w := s.NewWatchStream()
+	w := s.NewWatchStream(0)
 	defer w.Close()
 
 	w.Watch(t.Context(), 0, testKey, nil, 0)
@@ -63,7 +63,7 @@ func TestNewWatcherCancel(t *testing.T) {
 	testValue := []byte("bar")
 	s.Put(testKey, testValue, lease.NoLease)
 
-	w := s.NewWatchStream()
+	w := s.NewWatchStream(0)
 	defer w.Close()
 
 	wt, _ := w.Watch(t.Context(), 0, testKey, nil, 0)
@@ -105,7 +105,7 @@ etcd_debugging_mvcc_watcher_total %d
 		// we expect the gauge state to still be in its initial state
 		expectWatchGauge(initialGaugeState)
 
-		w := s.NewWatchStream()
+		w := s.NewWatchStream(0)
 		defer w.Close()
 
 		wt, _ := w.Watch(t.Context(), 0, testKey, nil, 0)
@@ -150,7 +150,7 @@ etcd_debugging_mvcc_watcher_total %d
 		// we expect the gauge state to still be in its initial state
 		expectWatchGauge(initialGaugeState)
 
-		w := s.NewWatchStream()
+		w := s.NewWatchStream(0)
 		defer w.Close()
 
 		wt, _ := w.Watch(t.Context(), 0, testKey, nil, rev-1)
@@ -205,7 +205,7 @@ etcd_debugging_mvcc_watcher_total %d
 		// we expect the gauge state to still be in its initial state
 		expectWatchGauge(initialGaugeState)
 
-		w := s.NewWatchStream()
+		w := s.NewWatchStream(0)
 
 		wt, _ := w.Watch(t.Context(), 0, testKey, nil, rev-1)
 
@@ -265,7 +265,7 @@ func TestCancelUnsynced(t *testing.T) {
 	testValue := []byte("bar")
 	s.Put(testKey, testValue, lease.NoLease)
 
-	w := s.NewWatchStream()
+	w := s.NewWatchStream(0)
 	defer w.Close()
 
 	// arbitrary number for watchers
@@ -304,7 +304,7 @@ func TestSyncWatchers(t *testing.T) {
 	testKey := []byte("foo")
 	testValue := []byte("bar")
 	s.Put(testKey, testValue, lease.NoLease)
-	w := s.NewWatchStream()
+	w := s.NewWatchStream(0)
 	defer w.Close()
 	watcherN := 100
 	for i := 0; i < watcherN; i++ {
@@ -468,7 +468,7 @@ func TestWatchCompacted(t *testing.T) {
 		t.Fatalf("failed to compact kv (%v)", err)
 	}
 
-	w := s.NewWatchStream()
+	w := s.NewWatchStream(0)
 	defer w.Close()
 
 	wt, _ := w.Watch(t.Context(), 0, testKey, nil, compactRev-1)
@@ -508,7 +508,7 @@ func TestWatchNoEventLossOnCompact(t *testing.T) {
 	_, err := s.Compact(traceutil.TODO(), compactRev)
 	require.NoErrorf(t, err, "failed to compact kv (%v)", err)
 
-	w := s.NewWatchStream()
+	w := s.NewWatchStream(0)
 	defer w.Close()
 
 	watchers := map[WatchID]int64{
@@ -552,7 +552,7 @@ func TestWatchFutureRev(t *testing.T) {
 	testKey := []byte("foo")
 	testValue := []byte("bar")
 
-	w := s.NewWatchStream()
+	w := s.NewWatchStream(0)
 	defer w.Close()
 
 	wrev := int64(10)
@@ -651,7 +651,7 @@ func testWatchRestore(t *testing.T, delayBeforeRestore, delayAfterRestore time.D
 	}
 	watchers := []WatchStream{}
 	for i, tc := range tcs {
-		w := s.NewWatchStream()
+		w := s.NewWatchStream(0)
 		defer w.Close()
 		watchers = append(watchers, w)
 		w.Watch(t.Context(), WatchID(i+1), testKey, nil, tc.startRevision)
@@ -743,7 +743,7 @@ func TestWatchBatchUnsynced(t *testing.T) {
 				txn.End()
 			}
 
-			w := s.NewWatchStream()
+			w := s.NewWatchStream(0)
 			defer w.Close()
 
 			w.Watch(t.Context(), 0, v, nil, 1)
@@ -890,7 +890,7 @@ func TestWatchVictims(t *testing.T) {
 	wg.Add(numWatches)
 	for i := 0; i < numWatches; i++ {
 		go func() {
-			w := s.NewWatchStream()
+			w := s.NewWatchStream(0)
 			w.Watch(t.Context(), 0, testKey, nil, 1)
 			defer func() {
 				w.Close()
@@ -960,7 +960,7 @@ func TestStressWatchCancelClose(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		go func() {
 			defer wg.Done()
-			w := s.NewWatchStream()
+			w := s.NewWatchStream(0)
 			ids := make([]WatchID, 10)
 			for i := range ids {
 				ids[i], _ = w.Watch(t.Context(), 0, testKey, nil, 0)
