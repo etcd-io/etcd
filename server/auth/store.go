@@ -247,6 +247,7 @@ type authStore struct {
 
 	lg        *zap.Logger
 	be        AuthBackend
+	beMu      sync.RWMutex
 	enabled   bool
 	enabledMu sync.RWMutex
 
@@ -270,6 +271,8 @@ func (as *authStore) AuthEnable() error {
 		as.lg.Info("authentication is already enabled; ignored auth enable request")
 		return nil
 	}
+	as.beMu.RLock()
+	defer as.beMu.RUnlock()
 	tx := as.be.BatchTx()
 	tx.Lock()
 	defer func() {
@@ -304,6 +307,7 @@ func (as *authStore) AuthDisable() {
 	if !as.enabled {
 		return
 	}
+	as.beMu.RLock()
 	b := as.be
 
 	tx := b.BatchTx()
@@ -313,6 +317,7 @@ func (as *authStore) AuthDisable() {
 	tx.Unlock()
 
 	b.ForceCommit()
+	as.beMu.RUnlock()
 
 	as.enabled = false
 	as.tokenProvider.disable()
@@ -334,7 +339,9 @@ func (as *authStore) Authenticate(ctx context.Context, username, password string
 	if !as.IsAuthEnabled() {
 		return nil, ErrAuthNotEnabled
 	}
+	as.beMu.RLock()
 	user := as.be.GetUser(username)
+	as.beMu.RUnlock()
 	if user == nil {
 		return nil, ErrAuthFailed
 	}
@@ -367,6 +374,8 @@ func (as *authStore) CheckPassword(username, password string) (uint64, error) {
 	// CompareHashAndPassword is very expensive, so we use closures
 	// to avoid putting it in the critical section of the tx lock.
 	revision, err := func() (uint64, error) {
+		as.beMu.RLock()
+		defer as.beMu.RUnlock()
 		tx := as.be.ReadTx()
 		tx.RLock()
 		defer tx.RUnlock()
@@ -394,7 +403,9 @@ func (as *authStore) CheckPassword(username, password string) (uint64, error) {
 }
 
 func (as *authStore) Recover(be AuthBackend) {
+	as.beMu.Lock()
 	as.be = be
+	as.beMu.Unlock()
 	tx := be.ReadTx()
 	tx.RLock()
 
@@ -425,6 +436,8 @@ func (as *authStore) UserAdd(r *pb.AuthUserAddRequest) (*pb.AuthUserAddResponse,
 		return nil, ErrUserEmpty
 	}
 
+	as.beMu.RLock()
+	defer as.beMu.RUnlock()
 	tx := as.be.BatchTx()
 	tx.Lock()
 	defer tx.Unlock()
@@ -471,6 +484,8 @@ func (as *authStore) UserDelete(r *pb.AuthUserDeleteRequest) (*pb.AuthUserDelete
 		return nil, ErrInvalidAuthMgmt
 	}
 
+	as.beMu.RLock()
+	defer as.beMu.RUnlock()
 	tx := as.be.BatchTx()
 	tx.Lock()
 	defer tx.Unlock()
@@ -495,6 +510,8 @@ func (as *authStore) UserDelete(r *pb.AuthUserDeleteRequest) (*pb.AuthUserDelete
 }
 
 func (as *authStore) UserChangePassword(r *pb.AuthUserChangePasswordRequest) (*pb.AuthUserChangePasswordResponse, error) {
+	as.beMu.RLock()
+	defer as.beMu.RUnlock()
 	tx := as.be.BatchTx()
 	tx.Lock()
 	defer tx.Unlock()
@@ -537,6 +554,8 @@ func (as *authStore) UserChangePassword(r *pb.AuthUserChangePasswordRequest) (*p
 }
 
 func (as *authStore) UserGrantRole(r *pb.AuthUserGrantRoleRequest) (*pb.AuthUserGrantRoleResponse, error) {
+	as.beMu.RLock()
+	defer as.beMu.RUnlock()
 	tx := as.be.BatchTx()
 	tx.Lock()
 	defer tx.Unlock()
@@ -582,7 +601,9 @@ func (as *authStore) UserGrantRole(r *pb.AuthUserGrantRoleRequest) (*pb.AuthUser
 }
 
 func (as *authStore) UserGet(r *pb.AuthUserGetRequest) (*pb.AuthUserGetResponse, error) {
+	as.beMu.RLock()
 	user := as.be.GetUser(r.Name)
+	as.beMu.RUnlock()
 
 	if user == nil {
 		return nil, ErrUserNotFound
@@ -594,7 +615,9 @@ func (as *authStore) UserGet(r *pb.AuthUserGetRequest) (*pb.AuthUserGetResponse,
 }
 
 func (as *authStore) UserList(r *pb.AuthUserListRequest) (*pb.AuthUserListResponse, error) {
+	as.beMu.RLock()
 	users := as.be.GetAllUsers()
+	as.beMu.RUnlock()
 
 	resp := &pb.AuthUserListResponse{Users: make([]string, len(users))}
 	for i := range users {
@@ -613,6 +636,8 @@ func (as *authStore) UserRevokeRole(r *pb.AuthUserRevokeRoleRequest) (*pb.AuthUs
 		return nil, ErrInvalidAuthMgmt
 	}
 
+	as.beMu.RLock()
+	defer as.beMu.RUnlock()
 	tx := as.be.BatchTx()
 	tx.Lock()
 	defer tx.Unlock()
@@ -656,7 +681,9 @@ func (as *authStore) UserRevokeRole(r *pb.AuthUserRevokeRoleRequest) (*pb.AuthUs
 func (as *authStore) RoleGet(r *pb.AuthRoleGetRequest) (*pb.AuthRoleGetResponse, error) {
 	var resp pb.AuthRoleGetResponse
 
+	as.beMu.RLock()
 	role := as.be.GetRole(r.Role)
+	as.beMu.RUnlock()
 	if role == nil {
 		return nil, ErrRoleNotFound
 	}
@@ -669,7 +696,9 @@ func (as *authStore) RoleGet(r *pb.AuthRoleGetRequest) (*pb.AuthRoleGetResponse,
 }
 
 func (as *authStore) RoleList(r *pb.AuthRoleListRequest) (*pb.AuthRoleListResponse, error) {
+	as.beMu.RLock()
 	roles := as.be.GetAllRoles()
+	as.beMu.RUnlock()
 
 	resp := &pb.AuthRoleListResponse{Roles: make([]string, len(roles))}
 	for i := range roles {
@@ -679,6 +708,8 @@ func (as *authStore) RoleList(r *pb.AuthRoleListRequest) (*pb.AuthRoleListRespon
 }
 
 func (as *authStore) RoleRevokePermission(r *pb.AuthRoleRevokePermissionRequest) (*pb.AuthRoleRevokePermissionResponse, error) {
+	as.beMu.RLock()
+	defer as.beMu.RUnlock()
 	tx := as.be.BatchTx()
 	tx.Lock()
 	defer tx.Unlock()
@@ -722,6 +753,8 @@ func (as *authStore) RoleDelete(r *pb.AuthRoleDeleteRequest) (*pb.AuthRoleDelete
 		return nil, ErrInvalidAuthMgmt
 	}
 
+	as.beMu.RLock()
+	defer as.beMu.RUnlock()
 	tx := as.be.BatchTx()
 	tx.Lock()
 	defer tx.Unlock()
@@ -766,6 +799,8 @@ func (as *authStore) RoleAdd(r *pb.AuthRoleAddRequest) (*pb.AuthRoleAddResponse,
 		return nil, ErrRoleEmpty
 	}
 
+	as.beMu.RLock()
+	defer as.beMu.RUnlock()
 	tx := as.be.BatchTx()
 	tx.Lock()
 	defer tx.Unlock()
@@ -813,6 +848,8 @@ func (as *authStore) RoleGrantPermission(r *pb.AuthRoleGrantPermissionRequest) (
 		return nil, ErrInvalidAuthMgmt
 	}
 
+	as.beMu.RLock()
+	defer as.beMu.RUnlock()
 	tx := as.be.BatchTx()
 	tx.Lock()
 	defer tx.Unlock()
@@ -876,6 +913,8 @@ func (as *authStore) isOpPermitted(userName string, revision uint64, key, rangeE
 		return ErrAuthOldRevision
 	}
 
+	as.beMu.RLock()
+	defer as.beMu.RUnlock()
 	tx := as.be.ReadTx()
 	tx.RLock()
 	defer tx.RUnlock()
@@ -918,6 +957,8 @@ func (as *authStore) IsAdminPermitted(authInfo *AuthInfo) error {
 		return ErrUserEmpty
 	}
 
+	as.beMu.RLock()
+	defer as.beMu.RUnlock()
 	tx := as.be.ReadTx()
 	tx.RLock()
 	defer tx.RUnlock()
@@ -1197,10 +1238,12 @@ func (as *authStore) WithRoot(ctx context.Context) context.Context {
 }
 
 func (as *authStore) HasRole(user, role string) bool {
+	as.beMu.RLock()
 	tx := as.be.BatchTx()
 	tx.Lock()
 	u := tx.UnsafeGetUser(user)
 	tx.Unlock()
+	as.beMu.RUnlock()
 
 	if u == nil {
 		as.lg.Warn(
