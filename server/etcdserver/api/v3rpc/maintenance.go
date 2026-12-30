@@ -35,7 +35,6 @@ import (
 	"go.etcd.io/etcd/server/v3/storage"
 	"go.etcd.io/etcd/server/v3/storage/backend"
 	"go.etcd.io/etcd/server/v3/storage/mvcc"
-	"go.etcd.io/etcd/server/v3/storage/schema"
 	"go.etcd.io/raft/v3"
 )
 
@@ -45,6 +44,10 @@ type KVGetter interface {
 
 type BackendGetter interface {
 	Backend() backend.Backend
+}
+
+type BackendSnapshotter interface {
+	BackendSnapshot() (backend.Snapshot, string)
 }
 
 type Defrager interface {
@@ -79,6 +82,7 @@ type maintenanceServer struct {
 	rg     apply.RaftStatusGetter
 	hasher mvcc.HashStorage
 	bg     BackendGetter
+	bs     BackendSnapshotter
 	defrag Defrager
 	a      Alarmer
 	lt     LeaderTransferrer
@@ -100,6 +104,7 @@ func NewMaintenanceServer(s *etcdserver.EtcdServer, healthNotifier notifier) pb.
 		rg:             s,
 		hasher:         s.KV().HashStorage(),
 		bg:             s,
+		bs:             s,
 		defrag:         s,
 		a:              s,
 		lt:             s,
@@ -138,12 +143,7 @@ func (ms *maintenanceServer) Defragment(ctx context.Context, sr *pb.DefragmentRe
 const snapshotSendBufferSize = 32 * 1024
 
 func (ms *maintenanceServer) Snapshot(sr *pb.SnapshotRequest, srv pb.Maintenance_SnapshotServer) error {
-	ver := schema.ReadStorageVersion(ms.bg.Backend().ReadTx())
-	storageVersion := ""
-	if ver != nil {
-		storageVersion = ver.String()
-	}
-	snap := ms.bg.Backend().Snapshot()
+	snap, storageVersion := ms.bs.BackendSnapshot()
 	pr, pw := io.Pipe()
 
 	defer pr.Close()

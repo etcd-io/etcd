@@ -1091,19 +1091,6 @@ func (s *EtcdServer) applySnapshot(ep *etcdProgress, toApply *toApply) {
 	s.bemu.Unlock()
 	bemuUnlocked = true
 
-	// Closing old backend might block until all the txns
-	// on the backend are finished.
-	// We do not want to wait on closing the old backend.
-	go func() {
-		lg.Info("closing old backend file")
-		defer func() {
-			lg.Info("closed old backend file")
-		}()
-		if err := oldbe.Close(); err != nil {
-			lg.Panic("failed to close old backend", zap.Error(err))
-		}
-	}()
-
 	lg.Info("restoring alarm store")
 
 	if err := s.restoreAlarms(); err != nil {
@@ -1127,6 +1114,20 @@ func (s *EtcdServer) applySnapshot(ep *etcdProgress, toApply *toApply) {
 	s.cluster.Recover(api.UpdateCapability)
 
 	lg.Info("restored cluster configuration")
+
+	// Closing old backend might block until all the txns
+	// on the backend are finished.
+	// We do not want to wait on closing the old backend.
+	// Close it only after all stores have switched to newbe.
+	go func() {
+		lg.Info("closing old backend file")
+		defer func() {
+			lg.Info("closed old backend file")
+		}()
+		if err := oldbe.Close(); err != nil {
+			lg.Panic("failed to close old backend", zap.Error(err))
+		}
+	}()
 	lg.Info("removing old peers from network")
 
 	// recover raft transport
@@ -2394,6 +2395,20 @@ func (s *EtcdServer) Backend() backend.Backend {
 	s.bemu.RLock()
 	defer s.bemu.RUnlock()
 	return s.be
+}
+
+// BackendSnapshot returns a snapshot of the current backend along with its
+// storage version string, holding bemu.RLock so applySnapshot cannot swap and
+// close the backend between reading the storage version and beginning the snapshot tx.
+func (s *EtcdServer) BackendSnapshot() (backend.Snapshot, string) {
+	s.bemu.RLock()
+	defer s.bemu.RUnlock()
+	ver := schema.ReadStorageVersion(s.be.ReadTx())
+	storageVersion := ""
+	if ver != nil {
+		storageVersion = ver.String()
+	}
+	return s.be.Snapshot(), storageVersion
 }
 
 func (s *EtcdServer) AuthStore() auth.AuthStore { return s.authStore }
