@@ -240,6 +240,8 @@ type watcherStream struct {
 	closing bool
 	// id is the registered watch id on the grpc stream
 	id int64
+	// closeErr is the error that closed this substream, if rejected on creation.
+	closeErr error
 
 	// buf holds all events received from etcd but not yet consumed by the client
 	buf []*WatchResponse
@@ -463,16 +465,17 @@ func (w *watcher) closeStream(wgs *watchGRPCStream) {
 	w.mu.Unlock()
 }
 
-func (w *watchGRPCStream) addSubstream(resp *pb.WatchResponse, ws *watcherStream) {
+func (w *watchGRPCStream) addSubstream(resp *pb.WatchResponse, ws *watcherStream) bool {
 	// check watch ID for backward compatibility (<= v3.3)
 	if resp.WatchId == InvalidWatchID || (resp.Canceled && resp.CancelReason != "") {
-		w.closeErr = v3rpc.Error(errors.New(resp.CancelReason))
+		ws.closeErr = v3rpc.Error(errors.New(resp.CancelReason))
 		// failed; no channel
 		close(ws.recvc)
-		return
+		return false
 	}
 	ws.id = resp.WatchId
 	w.substreams[ws.id] = ws
+	return true
 }
 
 func (w *watchGRPCStream) sendCloseSubstream(ws *watcherStream, resp *WatchResponse) {
@@ -491,8 +494,12 @@ func (w *watchGRPCStream) closeSubstream(ws *watcherStream) {
 	default:
 	}
 	// close subscriber's channel
-	if closeErr := w.closeErr; closeErr != nil && ws.initReq.ctx.Err() == nil {
-		go w.sendCloseSubstream(ws, &WatchResponse{Header: &pb.ResponseHeader{}, Canceled: true, closeErr: w.closeErr})
+	closeErr := ws.closeErr
+	if closeErr == nil {
+		closeErr = w.closeErr
+	}
+	if closeErr != nil && ws.initReq.ctx.Err() == nil {
+		go w.sendCloseSubstream(ws, &WatchResponse{Header: &pb.ResponseHeader{}, Canceled: true, closeErr: closeErr})
 	} else if ws.outc != nil {
 		close(ws.outc)
 	}
@@ -602,7 +609,9 @@ func (w *watchGRPCStream) run() {
 				// response to head of queue creation
 				if len(w.resuming) != 0 {
 					if ws := w.resuming[0]; ws != nil {
-						w.addSubstream(pbresp, ws)
+						if !w.addSubstream(pbresp, ws) {
+							closing[ws] = struct{}{}
+						}
 						w.dispatchEvent(pbresp)
 						w.resuming[0] = nil
 					}
