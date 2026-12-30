@@ -316,6 +316,9 @@ func NewServer(cfg config.ServerConfig) (srv *EtcdServer, err error) {
 	heartbeat := time.Duration(cfg.TickMs) * time.Millisecond
 	srv = &EtcdServer{
 		readych:               make(chan struct{}),
+		done:                  make(chan struct{}),
+		stop:                  make(chan struct{}),
+		stopping:              make(chan struct{}, 1),
 		Cfg:                   cfg,
 		lgMu:                  new(sync.RWMutex),
 		lg:                    cfg.Logger,
@@ -569,9 +572,6 @@ func (s *EtcdServer) start() {
 
 	s.w = wait.New()
 	s.applyWait = wait.NewTimeList()
-	s.done = make(chan struct{})
-	s.stop = make(chan struct{})
-	s.stopping = make(chan struct{}, 1)
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.read = read.NewRead(s, &s.r)
 	s.leaderChanged = notify.NewNotifier()
