@@ -60,6 +60,8 @@ var (
 	grpcProxyMetricsListenAddr         string
 	grpcProxyEndpoints                 []string
 	grpcProxyEndpointsAutoSyncInterval time.Duration
+	grpcProxyUser                      string
+	grpcProxyPassword                  string
 	grpcProxyDialKeepAliveTime         time.Duration
 	grpcProxyDialKeepAliveTimeout      time.Duration
 	grpcProxyPermitWithoutStream       bool
@@ -142,6 +144,8 @@ func newGRPCProxyStartCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&grpcProxyInsecureDiscovery, "insecure-discovery", false, "accept insecure SRV records")
 	cmd.Flags().StringSliceVar(&grpcProxyEndpoints, "endpoints", []string{"127.0.0.1:2379"}, "comma separated etcd cluster endpoints")
 	cmd.Flags().DurationVar(&grpcProxyEndpointsAutoSyncInterval, "endpoints-auto-sync-interval", 0, "etcd endpoints auto sync interval (disabled by default)")
+	cmd.Flags().StringVar(&grpcProxyUser, "user", "", "username used to authenticate proxy client requests such as endpoint auto-sync")
+	cmd.Flags().StringVar(&grpcProxyPassword, "password", "", "password used to authenticate proxy client requests such as endpoint auto-sync")
 	cmd.Flags().DurationVar(&grpcProxyDialKeepAliveTime, "dial-keepalive-time", 0, "keepalive time for client(grpc-proxy) connections (default 0, disable).")
 	cmd.Flags().DurationVar(&grpcProxyDialKeepAliveTimeout, "dial-keepalive-timeout", embed.DefaultGRPCKeepAliveTimeout, "keepalive timeout for client(grpc-proxy) connections (default 20s).")
 	cmd.Flags().BoolVar(&grpcProxyPermitWithoutStream, "permit-without-stream", false, "Enable client(grpc-proxy) to send keepalive pings even with no active RPCs.")
@@ -398,6 +402,8 @@ func newClientCfg(lg *zap.Logger, eps []string) (*clientv3.Config, error) {
 	cfg := clientv3.Config{
 		Endpoints:        eps,
 		AutoSyncInterval: grpcProxyEndpointsAutoSyncInterval,
+		Username:         grpcProxyUser,
+		Password:         grpcProxyPassword,
 		DialTimeout:      5 * time.Second,
 	}
 
