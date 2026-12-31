@@ -18,10 +18,15 @@ import (
 	"fmt"
 	"math/rand"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest"
 
 	bolt "go.etcd.io/bbolt"
 	"go.etcd.io/etcd/server/v3/storage/backend"
@@ -346,6 +351,215 @@ func TestRangeAfterOverwriteAndDeleteMatch(t *testing.T) {
 	checkRangeResponseMatch(t, b.BatchTx(), b.ReadTx(), schema.Test, []byte("foo"), nil, 0)
 	checkRangeResponseMatch(t, b.BatchTx(), b.ReadTx(), schema.Test, []byte("foo1"), nil, 0)
 	checkForEach(t, b.BatchTx(), b.ReadTx(), [][]byte{[]byte("foo")}, [][]byte{[]byte("bar3")})
+}
+
+func TestBatchTxBufferedUnlockAtomicDeleteAndPut(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		getReadTx func(b backend.Backend) backend.ReadTx
+	}{
+		{name: "ReadTx", getReadTx: func(b backend.Backend) backend.ReadTx { return b.ReadTx() }},
+		{name: "ConcurrentReadTx", getReadTx: func(b backend.Backend) backend.ReadTx { return b.ConcurrentReadTx() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := backend.DefaultBackendConfig(zap.NewNop())
+			cfg.BatchInterval = time.Hour
+			cfg.BatchLimit = 10000
+			cfg.UnsafeNoFsync = true
+			b, _ := betesting.NewTmpBackendFromCfg(t, cfg)
+			defer betesting.Close(t, b)
+
+			key := []byte("member-1")
+			wtx := b.BatchTx()
+			wtx.Lock()
+			wtx.UnsafeCreateBucket(schema.Members)
+			wtx.UnsafeCreateBucket(schema.MembersRemoved)
+			wtx.UnsafePut(schema.Members, key, []byte("active"))
+			wtx.Unlock()
+			b.ForceCommit()
+
+			var tornCount atomic.Int64
+			stop := make(chan struct{})
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						select {
+						case <-stop:
+							return
+						default:
+						}
+						rtx := tc.getReadTx(b)
+						rtx.RLock()
+						kMembers, _ := rtx.UnsafeRange(schema.Members, key, nil, 0)
+						kRemoved, _ := rtx.UnsafeRange(schema.MembersRemoved, key, nil, 0)
+						rtx.RUnlock()
+						if len(kMembers)+len(kRemoved) != 1 {
+							tornCount.Add(1)
+						}
+					}
+				}()
+			}
+
+			for range 200 {
+				wtx.Lock()
+				wtx.UnsafeDelete(schema.Members, key)
+				wtx.UnsafePut(schema.MembersRemoved, key, []byte("removed"))
+				wtx.Unlock()
+
+				wtx.Lock()
+				wtx.UnsafeDelete(schema.MembersRemoved, key)
+				wtx.UnsafePut(schema.Members, key, []byte("active"))
+				wtx.Unlock()
+			}
+
+			close(stop)
+			wg.Wait()
+			require.Zerof(t, tornCount.Load(), "concurrent %s observed torn Delete+Put state", tc.name)
+		})
+	}
+}
+
+func TestBatchTxBufferedUnlockInvalidatesConcurrentReadTxCache(t *testing.T) {
+	t.Run("DeleteCommit", func(t *testing.T) {
+		cfg := backend.DefaultBackendConfig(zaptest.NewLogger(t))
+		cfg.BatchInterval = time.Hour
+		cfg.BatchLimit = 10000
+		cfg.UnsafeNoFsync = true
+		b, _ := betesting.NewTmpBackendFromCfg(t, cfg)
+		defer betesting.Close(t, b)
+
+		tx := b.BatchTx()
+		tx.Lock()
+		tx.UnsafeCreateBucket(schema.Test)
+		tx.UnsafePut(schema.Test, []byte("k1"), []byte("v1"))
+		tx.Unlock()
+
+		// Populate txReadBufferCache with buffered k1=v1.
+		rtx := b.ConcurrentReadTx()
+		_, vs := rtx.UnsafeRange(schema.Test, []byte("k1"), nil, 0)
+		rtx.RUnlock()
+		require.Equal(t, [][]byte{[]byte("v1")}, vs)
+
+		// Delete k1; Unlock commits immediately without a writeback.
+		tx.Lock()
+		tx.UnsafeDelete(schema.Test, []byte("k1"))
+		tx.Unlock()
+
+		rtx = b.ConcurrentReadTx()
+		ks, vs := rtx.UnsafeRange(schema.Test, []byte("k1"), nil, 0)
+		rtx.RUnlock()
+		require.Empty(t, ks)
+		require.Empty(t, vs)
+	})
+
+	t.Run("BatchLimitOverwriteCommit", func(t *testing.T) {
+		cfg := backend.DefaultBackendConfig(zaptest.NewLogger(t))
+		cfg.BatchInterval = time.Hour
+		cfg.BatchLimit = 2
+		cfg.UnsafeNoFsync = true
+		b, _ := betesting.NewTmpBackendFromCfg(t, cfg)
+		defer betesting.Close(t, b)
+
+		tx := b.BatchTx()
+		tx.Lock()
+		tx.UnsafeCreateBucket(schema.Test)
+		tx.Unlock()
+		b.ForceCommit()
+
+		tx.Lock()
+		tx.UnsafePut(schema.Test, []byte("k1"), []byte("v1"))
+		tx.Unlock()
+
+		// Populate txReadBufferCache with buffered k1=v1.
+		rtx := b.ConcurrentReadTx()
+		_, vs := rtx.UnsafeRange(schema.Test, []byte("k1"), nil, 0)
+		rtx.RUnlock()
+		require.Equal(t, [][]byte{[]byte("v1")}, vs)
+
+		// Second pending op hits batchLimit=2 and commits immediately.
+		tx.Lock()
+		tx.UnsafePut(schema.Test, []byte("k1"), []byte("v2"))
+		tx.Unlock()
+
+		rtx = b.ConcurrentReadTx()
+		_, vs = rtx.UnsafeRange(schema.Test, []byte("k1"), nil, 0)
+		rtx.RUnlock()
+		require.Equal(t, [][]byte{[]byte("v2")}, vs)
+	})
+
+	t.Run("ForceCommitSafeRangeNoDuplicate", func(t *testing.T) {
+		cfg := backend.DefaultBackendConfig(zaptest.NewLogger(t))
+		cfg.BatchInterval = time.Hour
+		cfg.BatchLimit = 10000
+		cfg.UnsafeNoFsync = true
+		b, _ := betesting.NewTmpBackendFromCfg(t, cfg)
+		defer betesting.Close(t, b)
+
+		tx := b.BatchTx()
+		tx.Lock()
+		tx.UnsafeCreateBucket(schema.Key)
+		tx.UnsafeSeqPut(schema.Key, []byte("k1"), []byte("v1"))
+		tx.Unlock()
+
+		// Populate txReadBufferCache with buffered k1=v1.
+		rtx := b.ConcurrentReadTx()
+		ks, _ := rtx.UnsafeRange(schema.Key, []byte("k0"), []byte("k9"), 0)
+		rtx.RUnlock()
+		require.Equal(t, [][]byte{[]byte("k1")}, ks)
+
+		b.ForceCommit()
+
+		rtx = b.ConcurrentReadTx()
+		ks, vs := rtx.UnsafeRange(schema.Key, []byte("k0"), []byte("k9"), 0)
+		rtx.RUnlock()
+		require.Equal(t, [][]byte{[]byte("k1")}, ks)
+		require.Equal(t, [][]byte{[]byte("v1")}, vs)
+	})
+}
+
+func TestBatchTxBufferedUnlockPreCommitHookDoesNotLeakToWriteBuffer(t *testing.T) {
+	var hookWritten bool
+	cfg := backend.DefaultBackendConfig(zaptest.NewLogger(t))
+	cfg.BatchInterval = time.Hour
+	cfg.BatchLimit = 10000
+	cfg.UnsafeNoFsync = true
+	cfg.Hooks = backend.NewHooks(func(tx backend.UnsafeReadWriter) {
+		if !hookWritten {
+			hookWritten = true
+			tx.UnsafePut(schema.Test, []byte("hookKey"), []byte("v1"))
+		}
+	})
+	b, _ := betesting.NewTmpBackendFromCfg(t, cfg)
+	defer betesting.Close(t, b)
+
+	tx := b.BatchTx()
+	tx.Lock()
+	tx.UnsafeCreateBucket(schema.Test)
+	tx.UnsafePut(schema.Test, []byte("a"), []byte("1"))
+	tx.Unlock()
+	b.ForceCommit()
+
+	// Delete the key written by OnPreCommitUnsafe (commits immediately).
+	tx.Lock()
+	tx.UnsafeDelete(schema.Test, []byte("hookKey"))
+	tx.Unlock()
+
+	// Perform a buffered Put (writeback only). If the hook's write remained in
+	// batchTxBuffered.buf after commit, writeback would resurrect hookKey.
+	tx.Lock()
+	tx.UnsafePut(schema.Test, []byte("b"), []byte("2"))
+	tx.Unlock()
+
+	rtx := b.ReadTx()
+	rtx.RLock()
+	ks, _ := rtx.UnsafeRange(schema.Test, []byte("hookKey"), nil, 0)
+	_, bv := rtx.UnsafeRange(schema.Test, []byte("b"), nil, 0)
+	rtx.RUnlock()
+	require.Empty(t, ks)
+	require.Equal(t, [][]byte{[]byte("2")}, bv)
 }
 
 func checkRangeResponseMatch(t *testing.T, tx backend.BatchTx, rtx backend.ReadTx, bucket backend.Bucket, key, endKey []byte, limit int64) {
