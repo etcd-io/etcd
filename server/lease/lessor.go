@@ -99,6 +99,10 @@ type Lessor interface {
 	// the expiry of leases to less than the full TTL when possible.
 	Checkpoint(id LeaseID, remainingTTL int64) error
 
+	// CheckpointBatch applies the remainingTTL of multiple leases atomically in a single
+	// backend transaction.
+	CheckpointBatch(cps []*pb.LeaseCheckpoint) error
+
 	// Attach attaches given leaseItem to the lease with given LeaseID.
 	// If the lease does not exist, an error will be returned.
 	Attach(id LeaseID, items []LeaseItem) error
@@ -365,20 +369,43 @@ func (le *lessor) Revoke(id LeaseID) error {
 }
 
 func (le *lessor) Checkpoint(id LeaseID, remainingTTL int64) error {
+	return le.CheckpointBatch([]*pb.LeaseCheckpoint{{ID: int64(id), Remaining_TTL: remainingTTL}})
+}
+
+func (le *lessor) CheckpointBatch(cps []*pb.LeaseCheckpoint) error {
+	if len(cps) == 0 {
+		return nil
+	}
+
 	le.mu.Lock()
 	defer le.mu.Unlock()
 
-	if l, ok := le.leaseMap[id]; ok {
-		// when checkpointing, we only update the remainingTTL, Promote is responsible for applying this to lease expiry
-		l.remainingTTL = remainingTTL
-		if le.shouldPersistCheckpoints() {
-			l.persistTo(le.b)
+	shouldPersist := le.shouldPersistCheckpoints()
+	isPrimary := le.isPrimary()
+
+	var toPersist []*Lease
+	if shouldPersist {
+		toPersist = make([]*Lease, 0, len(cps))
+	}
+
+	for _, cp := range cps {
+		if cp == nil {
+			continue
 		}
-		if le.isPrimary() {
-			// schedule the next checkpoint as needed
-			le.scheduleCheckpointIfNeeded(l)
+		if l, ok := le.leaseMap[LeaseID(cp.ID)]; ok {
+			// when checkpointing, we only update the remainingTTL, Promote is responsible for applying this to lease expiry
+			l.remainingTTL = cp.Remaining_TTL
+			if shouldPersist {
+				toPersist = append(toPersist, l)
+			}
+			if isPrimary {
+				// schedule the next checkpoint as needed
+				le.scheduleCheckpointIfNeeded(l)
+			}
 		}
 	}
+
+	persistLeasesTo(le.b, toPersist)
 	return nil
 }
 
@@ -852,6 +879,8 @@ func (fl *FakeLessor) Grant(id LeaseID, ttl int64) (*Lease, error) {
 func (fl *FakeLessor) Revoke(id LeaseID) error { return nil }
 
 func (fl *FakeLessor) Checkpoint(id LeaseID, remainingTTL int64) error { return nil }
+
+func (fl *FakeLessor) CheckpointBatch(cps []*pb.LeaseCheckpoint) error { return nil }
 
 func (fl *FakeLessor) Attach(id LeaseID, items []LeaseItem) error { return nil }
 
