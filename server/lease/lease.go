@@ -60,6 +60,19 @@ func (l *Lease) persistTo(b backend.Backend) {
 	schema.MustUnsafePutLease(tx, &lpb)
 }
 
+func persistLeasesTo(b backend.Backend, leases []*Lease) {
+	if len(leases) == 0 {
+		return
+	}
+	tx := b.BatchTx()
+	tx.LockInsideApply()
+	defer tx.Unlock()
+	for _, l := range leases {
+		lpb := leasepb.Lease{ID: int64(l.ID), TTL: l.ttl, RemainingTTL: l.remainingTTL}
+		schema.MustUnsafePutLease(tx, &lpb)
+	}
+}
+
 // TTL returns the TTL of the Lease.
 func (l *Lease) TTL() int64 {
 	return l.ttl

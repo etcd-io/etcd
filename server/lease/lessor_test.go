@@ -23,6 +23,7 @@ import (
 	"reflect"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -667,6 +668,194 @@ func TestLessorCheckpointPersistenceAfterRestart(t *testing.T) {
 				t.Errorf("getRemainingTTL() = %d, expected: %d", l.getRemainingTTL(), tc.expectRemainingTTL)
 			}
 		})
+	}
+}
+
+func TestLessorCheckpointBatch(t *testing.T) {
+	lg := zaptest.NewLogger(t)
+	dir, be := NewTestBackend(t)
+	defer os.RemoveAll(dir)
+	defer be.Close()
+
+	cfg := LessorConfig{MinLeaseTTL: minLeaseTTL, CheckpointPersist: true}
+	le := newLessor(lg, be, clusterLatest(), cfg)
+	l1, err := le.Grant(1, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l2, err := le.Grant(2, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := le.CheckpointBatch(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := le.CheckpointBatch([]*pb.LeaseCheckpoint{
+		{ID: 1, Remaining_TTL: 40},
+		{ID: 999, Remaining_TTL: 10}, // unknown lease should be skipped
+		{ID: 2, Remaining_TTL: 55},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := l1.getRemainingTTL(); got != 40 {
+		t.Fatalf("lease 1 remainingTTL = %d, want 40", got)
+	}
+	if got := l2.getRemainingTTL(); got != 55 {
+		t.Fatalf("lease 2 remainingTTL = %d, want 55", got)
+	}
+
+	le.Stop()
+
+	le2 := newLessor(lg, be, clusterLatest(), cfg)
+	defer le2.Stop()
+	if got := le2.Lookup(1).getRemainingTTL(); got != 40 {
+		t.Fatalf("recovered lease 1 remainingTTL = %d, want 40", got)
+	}
+	if got := le2.Lookup(2).getRemainingTTL(); got != 55 {
+		t.Fatalf("recovered lease 2 remainingTTL = %d, want 55", got)
+	}
+}
+
+type preCommitHookFunc func(tx backend.UnsafeReadWriter)
+
+func (f preCommitHookFunc) OnPreCommitUnsafe(tx backend.UnsafeReadWriter) {
+	f(tx)
+}
+
+//go:noinline
+func applyEntries(f func()) {
+	f()
+}
+
+func TestLessorCheckpointBatchAtomicWithConsistentIndex(t *testing.T) {
+	lg := zaptest.NewLogger(t)
+	dbPath := filepath.Join(t.TempDir(), "be.db")
+
+	var applyingIdx atomic.Uint64
+	var committedIdx atomic.Uint64
+	var postLockCalls atomic.Int32
+	var countingHook atomic.Bool
+	var sawIndex6Commit atomic.Bool
+	var partialCommitErr atomic.Bool
+
+	hooks := preCommitHookFunc(func(tx backend.UnsafeReadWriter) {
+		ci := committedIdx.Load()
+		if ci > 0 {
+			schema.UnsafeUpdateConsistentIndex(tx, ci, 1)
+		}
+		savedCI, _ := schema.UnsafeReadConsistentIndex(tx)
+		if savedCI != 6 {
+			return
+		}
+		sawIndex6Commit.Store(true)
+		remByID := map[int64]int64{}
+		for _, lpb := range schema.MustUnsafeGetAllLeases(tx) {
+			remByID[lpb.ID] = lpb.RemainingTTL
+		}
+		if remByID[101] != 42 || remByID[102] != 42 {
+			partialCommitErr.Store(true)
+		}
+	})
+
+	be := backend.New(backend.BackendConfig{
+		Path:          dbPath,
+		BatchInterval: 10 * time.Second,
+		BatchLimit:    1,
+		Logger:        lg,
+		Hooks:         hooks,
+	})
+
+	tx := be.BatchTx()
+	tx.LockOutsideApply()
+	tx.UnsafeCreateBucket(schema.Meta)
+	tx.UnsafeCreateBucket(schema.Lease)
+	tx.Unlock()
+	be.ForceCommit()
+
+	be.SetTxPostLockInsideApplyHook(func() {
+		if countingHook.Load() {
+			postLockCalls.Add(1)
+		}
+		idx := applyingIdx.Load()
+		if idx > committedIdx.Load() {
+			committedIdx.Store(idx)
+		}
+	})
+
+	le := newLessor(lg, be, clusterLatest(), LessorConfig{
+		MinLeaseTTL:       minLeaseTTL,
+		CheckpointPersist: true,
+	})
+
+	applyingIdx.Store(5)
+	applyEntries(func() {
+		if _, err := le.Grant(101, 100); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := le.Grant(102, 100); err != nil {
+			t.Fatal(err)
+		}
+	})
+	be.ForceCommit()
+
+	applyingIdx.Store(6)
+	countingHook.Store(true)
+	var err error
+	applyEntries(func() {
+		err = le.CheckpointBatch([]*pb.LeaseCheckpoint{
+			{ID: 101, Remaining_TTL: 42},
+			{ID: 102, Remaining_TTL: 42},
+		})
+	})
+	countingHook.Store(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	be.ForceCommit()
+	le.Stop()
+	be.Close()
+
+	if got := postLockCalls.Load(); got != 1 {
+		t.Fatalf("postLockCalls = %d, want 1", got)
+	}
+	if !sawIndex6Commit.Load() {
+		t.Fatal("expected consistent_index 6 to be committed")
+	}
+	if partialCommitErr.Load() {
+		t.Fatal("consistent_index 6 was committed before all lease checkpoints were written")
+	}
+
+	recoveredBe := backend.New(backend.BackendConfig{
+		Path:          dbPath,
+		BatchInterval: 10 * time.Second,
+		BatchLimit:    1000,
+		Logger:        lg,
+	})
+	defer recoveredBe.Close()
+
+	rtx := recoveredBe.ReadTx()
+	rtx.RLock()
+	recoveredCI, _ := schema.UnsafeReadConsistentIndex(rtx)
+	rtx.RUnlock()
+
+	btx := recoveredBe.BatchTx()
+	btx.LockOutsideApply()
+	leases := schema.MustUnsafeGetAllLeases(btx)
+	btx.Unlock()
+
+	remByID := map[int64]int64{}
+	for _, lpb := range leases {
+		remByID[lpb.ID] = lpb.RemainingTTL
+	}
+
+	if recoveredCI != 6 {
+		t.Fatalf("recovered consistent_index = %d, want 6", recoveredCI)
+	}
+	if remByID[101] != 42 || remByID[102] != 42 {
+		t.Fatalf("recovered remainingTTLs = %v, want 101:42 and 102:42", remByID)
 	}
 }
 
