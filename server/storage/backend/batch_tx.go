@@ -328,10 +328,6 @@ func newBatchTxBuffered(backend *backend) *batchTxBuffered {
 func (t *batchTxBuffered) Unlock() {
 	if t.pending != 0 {
 		t.backend.readTx.Lock() // blocks txReadBuffer for writing.
-		// gofail: var beforeWritebackBuf struct{}
-		t.buf.writeback(&t.backend.readTx.buf)
-		// gofail: var afterWritebackBuf struct{}
-		t.backend.readTx.Unlock()
 		// We commit the transaction when the number of pending operations
 		// reaches the configured limit(batchLimit) to prevent it from
 		// becoming excessively large.
@@ -352,9 +348,17 @@ func (t *batchTxBuffered) Unlock() {
 		//
 		// Please also refer to
 		// https://github.com/etcd-io/etcd/pull/17119#issuecomment-1857547158
+		//
+		// Keep readTx locked across the commit so concurrent readers never see
+		// buffered puts before deletes in the same batch are committed.
 		if t.pending >= t.backend.batchLimit || t.pendingDeleteOperations > 0 {
-			t.commit(false)
+			t.unsafeCommit(false)
+		} else {
+			// gofail: var beforeWritebackBuf struct{}
+			t.buf.writeback(&t.backend.readTx.buf)
+			// gofail: var afterWritebackBuf struct{}
 		}
+		t.backend.readTx.Unlock()
 	}
 	t.batchTx.Unlock()
 }
@@ -398,6 +402,7 @@ func (t *batchTxBuffered) unsafeCommit(stop bool) {
 	}
 
 	t.batchTx.commit(stop)
+	t.buf.reset()
 	t.pendingDeleteOperations = 0
 
 	if !stop {
