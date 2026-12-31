@@ -176,7 +176,8 @@ type lessor struct {
 	// before the actual TTL is known to the lease client
 	firstKeepAliveTimeout time.Duration
 
-	// firstKeepAliveOnce ensures stream starts after first KeepAlive call.
+	// Use firstKeepAliveOnce under mu so Close cannot skip stream teardown
+	// once KeepAlive has registered a channel.
 	firstKeepAliveOnce sync.Once
 
 	callOpts []grpc.CallOption
@@ -310,16 +311,15 @@ func (l *lessor) KeepAlive(ctx context.Context, id LeaseID) (<-chan *LeaseKeepAl
 		ka.ctxs = append(ka.ctxs, ctx)
 		ka.chs = append(ka.chs, ch)
 	}
+	l.firstKeepAliveOnce.Do(func() {
+		go l.recvKeepAliveLoop()
+		go l.deadlineLoop()
+	})
 	l.mu.Unlock()
 
 	if ctx.Done() != nil {
 		go l.keepAliveCtxCloser(ctx, id, ka.donec)
 	}
-	l.firstKeepAliveOnce.Do(func() {
-		go l.recvKeepAliveLoop()
-		go l.deadlineLoop()
-	})
-
 	return ch, nil
 }
 
@@ -340,8 +340,11 @@ func (l *lessor) KeepAliveOnce(ctx context.Context, id LeaseID) (*LeaseKeepAlive
 
 func (l *lessor) Close() error {
 	l.stopCancel()
-	// close for synchronous teardown if stream goroutines never launched
+	l.mu.Lock()
+	// Close synchronously if the stream goroutines never launched.
 	l.firstKeepAliveOnce.Do(func() { close(l.donec) })
+	l.mu.Unlock()
+
 	<-l.donec
 	return nil
 }
@@ -456,12 +459,12 @@ func (l *lessor) keepAliveOnce(ctx context.Context, id LeaseID) (karesp *LeaseKe
 func (l *lessor) recvKeepAliveLoop() (gerr error) {
 	defer func() {
 		l.mu.Lock()
-		close(l.donec)
 		l.loopErr = gerr
 		for _, ka := range l.keepAlives {
 			ka.close()
 		}
 		l.keepAlives = make(map[LeaseID]*keepAlive)
+		close(l.donec)
 		l.mu.Unlock()
 	}()
 
