@@ -205,7 +205,7 @@ func (c *Client) Sync(ctx context.Context) error {
 }
 
 func (c *Client) autoSync() {
-	if c.cfg.AutoSyncInterval  <= time.Duration(0) {
+	if c.cfg.AutoSyncInterval <= time.Duration(0) {
 		return
 	}
 
