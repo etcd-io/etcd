@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	"go.etcd.io/etcd/client/pkg/v3/types"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/tests/v3/framework/integration"
@@ -156,6 +157,27 @@ func TestMemberUpdate(t *testing.T) {
 	if !reflect.DeepEqual(resp.Members[0].PeerURLs, urls) {
 		t.Errorf("urls = %v, want %v", urls, resp.Members[0].PeerURLs)
 	}
+}
+
+func TestRejectedMemberUpdateOnRestart(t *testing.T) {
+	integration.BeforeTest(t)
+	clus := integration.NewCluster(t, &integration.ClusterConfig{Size: 3})
+	defer clus.Terminate(t)
+
+	m := clus.Members[0]
+	peerID := uint64(clus.Members[1].Server.MemberID())
+	expected := clus.Members[1].PeerURLs.StringSlice()
+	_, err := m.Client.MemberUpdate(t.Context(), peerID, clus.Members[2].PeerURLs.StringSlice())
+	require.ErrorIs(t, err, rpctypes.ErrPeerURLExist)
+
+	m.Stop(t)
+	require.NoError(t, m.Restart(t))
+	m.WaitOK(t)
+
+	// A linearizable read ensures the restarted member has replayed the change.
+	peer, err := getMemberByID(t.Context(), m.Client, peerID)
+	require.NoError(t, err)
+	require.Equal(t, expected, peer.PeerURLs)
 }
 
 func TestMemberUpdateLearner(t *testing.T) {

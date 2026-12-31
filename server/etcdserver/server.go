@@ -2022,13 +2022,15 @@ func (s *EtcdServer) applyConfChange(cc *raftpb.ConfChange, ep *etcdProgress, sh
 		return false, err
 	}
 
-	// We don't validate the configuration change when `shouldApplyV3`
-	// is false, so we shouldn't apply it to raft either in this case.
-	// Otherwise, we might apply an invalid confChange (which failed
-	// the validation previously) to raft on bootstrap.
-	if shouldApplyV3 {
-		ep.confState = s.r.ApplyConfChange(cc)
+	// Bootstrap already restored membership and transport peers from the backend.
+	// Replaying these entries could apply changes that failed validation originally.
+	if !shouldApplyV3 {
+		removedSelf := cc.GetType() == raftpb.ConfChangeRemoveNode &&
+			types.ID(cc.GetNodeId()) == s.MemberID() && s.cluster.IsIDRemoved(s.MemberID())
+		return removedSelf, nil
 	}
+
+	ep.confState = s.r.ApplyConfChange(cc)
 	s.beHooks.SetConfState(ep.confState)
 	switch cc.GetType() {
 	case raftpb.ConfChangeAddNode, raftpb.ConfChangeAddLearnerNode:
