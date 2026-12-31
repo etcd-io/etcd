@@ -22,6 +22,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -90,6 +91,11 @@ type WAL struct {
 	mu      sync.Mutex
 	enti    uint64   // index of the last entry saved to the wal
 	encoder *encoder // encoder to encode records
+
+	// maxSnapIndex is the highest snapshot index recorded in the WAL. Snapshot
+	// records with a lower index would otherwise be appended out of order and
+	// supersede progress on recovery, so SaveSnapshot skips them.
+	maxSnapIndex uint64
 
 	locks []*fileutil.LockedFile // the locked files the WAL holds (the name is increasing)
 	fp    *filePipeline
@@ -530,6 +536,9 @@ func (w *WAL) ReadAll() (metadata []byte, state *raftpb.HardState, ents []*raftp
 		case SnapshotType:
 			var snap walpb.Snapshot
 			pbutil.MustUnmarshalMessage(&snap, rec.Data)
+			if snap.GetIndex() > w.maxSnapIndex {
+				w.maxSnapIndex = snap.GetIndex()
+			}
 			if snap.GetIndex() == w.start.GetIndex() {
 				if snap.GetTerm() != w.start.GetTerm() {
 					state.Reset()
@@ -696,6 +705,11 @@ func validSnapshotEntries(lg *zap.Logger, walDir string) ([]*walpb.Snapshot, err
 		}
 	}
 	snaps = snaps[:n:n]
+	// Snapshot records are not necessarily written in increasing index order;
+	// callers pick the last entry as the latest one.
+	sort.SliceStable(snaps, func(i, j int) bool {
+		return snaps[i].GetIndex() < snaps[j].GetIndex()
+	})
 	return snaps, nil
 }
 
@@ -899,6 +913,9 @@ func (w *WAL) sync() error {
 }
 
 func (w *WAL) Sync() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
 	return w.sync()
 }
 
@@ -1054,6 +1071,15 @@ func (w *WAL) SaveSnapshot(e *walpb.Snapshot) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	if e.GetIndex() < w.maxSnapIndex {
+		w.lg.Warn(
+			"ignoring snapshot older than the latest WAL snapshot",
+			zap.Uint64("snapshot-index", e.GetIndex()),
+			zap.Uint64("latest-snapshot-index", w.maxSnapIndex),
+		)
+		return nil
+	}
+
 	rec := &walpb.Record{Type: new(SnapshotType), Data: b}
 	if err := w.encoder.encode(rec); err != nil {
 		return err
@@ -1061,6 +1087,9 @@ func (w *WAL) SaveSnapshot(e *walpb.Snapshot) error {
 	// update enti only when snapshot is ahead of last index
 	if w.enti < e.GetIndex() {
 		w.enti = e.GetIndex()
+	}
+	if w.maxSnapIndex < e.GetIndex() {
+		w.maxSnapIndex = e.GetIndex()
 	}
 	return w.sync()
 }

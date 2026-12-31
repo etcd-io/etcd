@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -1248,4 +1249,94 @@ func TestLastRecordLengthExceedFileEnd(t *testing.T) {
 	// Note: The wal file will be repaired automatically in production
 	// environment, but only once.
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+// TestSaveSnapshotOutOfOrder ensures a delayed snapshot with an older index
+// neither becomes the latest snapshot nor makes the WAL unreadable on restart.
+func TestSaveSnapshotOutOfOrder(t *testing.T) {
+	p := t.TempDir()
+	lg := zaptest.NewLogger(t)
+
+	w, err := Create(lg, p, []byte("metadata"))
+	require.NoError(t, err)
+
+	require.NoError(t, w.Save(
+		&raftpb.HardState{Term: new(uint64(1)), Commit: new(uint64(10))},
+		[]*raftpb.Entry{
+			{Term: new(uint64(1)), Index: new(uint64(1)), Data: []byte("d")},
+			{Term: new(uint64(1)), Index: new(uint64(10)), Data: []byte("d")},
+		},
+	))
+	require.NoError(t, w.SaveSnapshot(&walpb.Snapshot{
+		Index:     new(uint64(20)),
+		Term:      new(uint64(2)),
+		ConfState: &confState,
+	}))
+	require.NoError(t, w.Save(
+		&raftpb.HardState{Term: new(uint64(2)), Commit: new(uint64(20))},
+		[]*raftpb.Entry{{Term: new(uint64(2)), Index: new(uint64(21)), Data: []byte("post-snap")}},
+	))
+	// A stale snapshot arrives after a newer one.
+	require.NoError(t, w.SaveSnapshot(&walpb.Snapshot{
+		Index:     new(uint64(10)),
+		Term:      new(uint64(1)),
+		ConfState: &confState,
+	}))
+	require.NoError(t, w.Close())
+
+	walSnaps, err := ValidSnapshotEntries(lg, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, walSnaps)
+	chosen := walSnaps[len(walSnaps)-1]
+	require.Equal(t, uint64(20), chosen.GetIndex())
+
+	rw, err := Open(lg, p, chosen)
+	require.NoError(t, err)
+	defer rw.Close()
+
+	_, _, ents, err := rw.ReadAll()
+	require.NoError(t, err)
+	require.Len(t, ents, 1)
+	require.Equal(t, uint64(21), ents[0].GetIndex())
+}
+
+func TestSyncReleaseLockToDataRace(t *testing.T) {
+	oldSegmentSizeBytes := SegmentSizeBytes
+	SegmentSizeBytes = 1024
+	defer func() { SegmentSizeBytes = oldSegmentSizeBytes }()
+
+	lg := zaptest.NewLogger(t)
+	p := t.TempDir()
+
+	w, err := Create(lg, p, nil)
+	require.NoError(t, err)
+	defer w.Close()
+
+	payload := make([]byte, 512)
+	for i := uint64(1); i <= 40; i++ {
+		require.NoError(t, w.Save(
+			&raftpb.HardState{Term: new(uint64(1)), Commit: new(i)},
+			[]*raftpb.Entry{{Term: new(uint64(1)), Index: new(i), Data: payload}},
+		))
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 200; i++ {
+			_ = w.Sync()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for idx := uint64(2); idx <= 38; idx++ {
+			_ = w.ReleaseLockTo(idx)
+		}
+	}()
+	close(start)
+	wg.Wait()
 }
