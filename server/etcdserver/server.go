@@ -1052,7 +1052,11 @@ func (s *EtcdServer) applySnapshot(ep *etcdProgress, toApply *toApply) {
 	}()
 
 	// gofail: var applyBeforeOpenSnapshot struct{}
-	newbe, err := serverstorage.OpenSnapshotBackend(s.Cfg, s.snapshotter, toApply.snapshot, s.beHooks)
+	// The old backend is closed asynchronously below and keeps running its hooks
+	// until then, so the new backend needs its own. Otherwise a ConfState pending
+	// for one backend could be written to, or marked as saved by, the other one.
+	newHooks := serverstorage.NewBackendHooks(lg, s.consistIndex)
+	newbe, err := serverstorage.OpenSnapshotBackend(s.Cfg, s.snapshotter, toApply.snapshot, newHooks)
 	if err != nil {
 		lg.Panic("failed to open snapshot backend", zap.Error(err))
 	}
@@ -1088,6 +1092,7 @@ func (s *EtcdServer) applySnapshot(ep *etcdProgress, toApply *toApply) {
 
 	oldbe := s.be
 	s.be = newbe
+	s.beHooks = newHooks
 	s.bemu.Unlock()
 	bemuUnlocked = true
 
