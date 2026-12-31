@@ -549,3 +549,49 @@ func (mc *mockCluster) MemberUpdate(ctx context.Context, id uint64, peerAddrs []
 func (mc *mockCluster) MemberPromote(ctx context.Context, id uint64) (*MemberPromoteResponse, error) {
 	return nil, nil
 }
+
+
+type countingCluster struct {
+	mockCluster
+	mu              sync.Mutex
+	memberListCalls int
+}
+
+func (cc *countingCluster) MemberList(ctx context.Context, opts ...OpOption) (*MemberListResponse, error) {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	cc.memberListCalls++
+	return nil, errors.New("member list should not be called")
+}
+
+func (cc *countingCluster) calls() int {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	return cc.memberListCalls
+}
+
+func TestAutoSyncNegativeIntervalDisabled(t *testing.T) {
+	cluster := &countingCluster{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cli := &Client{
+		ctx:     ctx,
+		cancel:  cancel,
+		cfg:     Config{AutoSyncInterval: -time.Second},
+		Cluster: cluster,
+	}
+	cli.lg.Store(zap.NewNop())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cli.autoSync()
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		cancel()
+		<-done
+		t.Fatal("autoSync did not return for a negative AutoSyncInterval")
+	}
+	require.Zero(t, cluster.calls())
+}
