@@ -361,6 +361,73 @@ func TestApplyConfChangeError(t *testing.T) {
 	}
 }
 
+type peerChangeRecorder struct {
+	nopTransporter
+	changes []types.ID
+}
+
+func (tr *peerChangeRecorder) AddPeer(id types.ID, _ []string) {
+	tr.changes = append(tr.changes, id)
+}
+
+func (tr *peerChangeRecorder) UpdatePeer(id types.ID, _ []string) {
+	tr.changes = append(tr.changes, id)
+}
+
+func (tr *peerChangeRecorder) RemovePeer(id types.ID) {
+	tr.changes = append(tr.changes, id)
+}
+
+func TestApplyConfChangeReplay(t *testing.T) {
+	srv := newServer(t, newNodeRecorder())
+	srv.memberID = 1
+	srv.w = wait.New()
+	tr := &peerChangeRecorder{}
+	srv.r.transport = tr
+	local := membership.RaftAttributes{PeerURLs: []string{"http://local:2380"}}
+	peer := membership.RaftAttributes{PeerURLs: []string{"http://peer:2380"}}
+	srv.cluster.AddMember(&membership.Member{ID: 1, RaftAttributes: local}, membership.ApplyBoth)
+	srv.cluster.AddMember(&membership.Member{ID: 2, RaftAttributes: peer}, membership.ApplyBoth)
+
+	ep := &etcdProgress{confState: &raftpb.ConfState{Voters: []uint64{1, 2}}}
+	update, err := json.Marshal(&membership.Member{ID: 2, RaftAttributes: local})
+	require.NoError(t, err)
+	add, err := json.Marshal(&membership.Member{ID: 3, RaftAttributes: local})
+	require.NoError(t, err)
+
+	var entries []*raftpb.Entry
+	for i, tc := range []struct {
+		kind    raftpb.ConfChangeType
+		id      uint64
+		ctx     []byte
+		wantErr error
+	}{
+		{raftpb.ConfChangeUpdateNode, 2, update, membership.ErrPeerURLexists},
+		{raftpb.ConfChangeAddNode, 3, add, membership.ErrPeerURLexists},
+		{raftpb.ConfChangeRemoveNode, 3, nil, membership.ErrIDNotFound},
+	} {
+		cc := &raftpb.ConfChange{Type: tc.kind.Enum(), NodeId: &tc.id, Context: tc.ctx}
+		entry := &raftpb.Entry{
+			Index: new(uint64(i + 1)),
+			Term:  new(uint64(1)),
+			Type:  raftpb.EntryConfChange.Enum(),
+			Data:  pbutil.MustMarshalMessage(cc),
+		}
+		entries = append(entries, entry)
+		ch := srv.w.Register(cc.GetId())
+		srv.apply([]*raftpb.Entry{entry}, ep, nil)
+		require.ErrorIs(t, (<-ch).(*confChangeResponse).err, tc.wantErr)
+	}
+	require.Empty(t, tr.changes)
+
+	// Replay the original WAL entries against the membership restored from the backend.
+	srv.cluster.UnsafeLoad()
+	_, _, stop := srv.apply(entries, ep, nil)
+	require.False(t, stop)
+	require.Equal(t, peer.PeerURLs, srv.cluster.Member(2).PeerURLs)
+	require.Empty(t, tr.changes)
+}
+
 func TestApplyConfChangeShouldStop(t *testing.T) {
 	lg := zaptest.NewLogger(t)
 	be, _ := betesting.NewDefaultTmpBackend(t)
@@ -402,8 +469,13 @@ func TestApplyConfChangeShouldStop(t *testing.T) {
 		t.Errorf("shouldStop = %t, want %t", shouldStop, false)
 	}
 
-	// remove local member
+	// Replaying a removal must only stop the server if the removal was persisted.
 	cc.NodeId = new(uint64(1))
+	shouldStop, err = srv.applyConfChange(&cc, ep, membership.ApplyV2storeOnly)
+	require.NoError(t, err)
+	require.False(t, shouldStop)
+
+	// remove local member
 	shouldStop, err = srv.applyConfChange(&cc, ep, true)
 	if err != nil {
 		t.Fatalf("unexpected error %v", err)
@@ -411,6 +483,10 @@ func TestApplyConfChangeShouldStop(t *testing.T) {
 	if !shouldStop {
 		t.Errorf("shouldStop = %t, want %t", shouldStop, true)
 	}
+
+	shouldStop, err = srv.applyConfChange(&cc, ep, membership.ApplyV2storeOnly)
+	require.NoError(t, err)
+	require.True(t, shouldStop)
 }
 
 // TestApplyConfigChangeUpdatesConsistIndex ensures a config change also updates the consistIndex
