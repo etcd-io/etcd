@@ -65,6 +65,7 @@ import (
 	"go.etcd.io/etcd/server/v3/mock/mockstore"
 	"go.etcd.io/etcd/server/v3/mock/mockwait"
 	serverstorage "go.etcd.io/etcd/server/v3/storage"
+	"go.etcd.io/etcd/server/v3/storage/backend"
 	betesting "go.etcd.io/etcd/server/v3/storage/backend/testing"
 	"go.etcd.io/etcd/server/v3/storage/mvcc"
 	"go.etcd.io/etcd/server/v3/storage/schema"
@@ -754,6 +755,116 @@ func TestSnapshotOrdering(t *testing.T) {
 	if ac := <-p.Chan(); ac.Name != "Release" {
 		t.Fatalf("expected Release, got %+v", ac)
 	}
+}
+
+// closeNotifyBackend closes closedc once the backend is closed.
+type closeNotifyBackend struct {
+	backend.Backend
+	closedc chan struct{}
+}
+
+func (b *closeNotifyBackend) Close() error {
+	defer close(b.closedc)
+	return b.Backend.Close()
+}
+
+// TestApplySnapshotConfState ensures that a ConfState pending in the old backend
+// doesn't overwrite the one in the snapshot, and that closing the old backend
+// doesn't drop a ConfState set after the snapshot was applied.
+func TestApplySnapshotConfState(t *testing.T) {
+	lg := zaptest.NewLogger(t)
+	testdir := t.TempDir()
+	snapdir := filepath.Join(testdir, "member", "snap")
+	require.NoError(t, os.MkdirAll(snapdir, 0o755))
+
+	const snapIndex, snapTerm = uint64(10), uint64(1)
+	snapConfState := &raftpb.ConfState{Voters: []uint64{1, 2, 3}}
+
+	// Create the snapshot db as received from the leader.
+	bcfg := backend.DefaultBackendConfig(lg)
+	bcfg.Path = filepath.Join(snapdir, fmt.Sprintf("%016x.snap.db", snapIndex))
+	snapbe := backend.New(bcfg)
+	schema.CreateMetaBucket(snapbe.BatchTx())
+	schema.NewMembershipBackend(lg, snapbe).MustCreateBackendBuckets()
+	schema.NewAlarmBackend(lg, snapbe).CreateAlarmBucket()
+	tx := snapbe.BatchTx()
+	tx.LockOutsideApply()
+	schema.UnsafeUpdateConsistentIndex(tx, snapIndex, snapTerm)
+	schema.MustUnsafeSaveConfStateToBackend(lg, tx, snapConfState)
+	tx.Unlock()
+	require.NoError(t, snapbe.Close())
+
+	ci := cindex.NewConsistentIndex(nil)
+	oldHooks := serverstorage.NewBackendHooks(lg, ci)
+	bcfg = backend.DefaultBackendConfig(lg)
+	// Only commit when the test asks for it.
+	bcfg.BatchInterval = time.Hour
+	bcfg.Hooks = oldHooks
+	tmpbe, _ := betesting.NewTmpBackendFromCfg(t, bcfg)
+	oldbe := &closeNotifyBackend{Backend: tmpbe, closedc: make(chan struct{})}
+	ci.SetBackend(oldbe)
+	schema.CreateMetaBucket(oldbe.BatchTx())
+
+	cl := membership.NewCluster(lg)
+	cl.SetBackend(schema.NewMembershipBackend(lg, oldbe))
+	s := &EtcdServer{
+		lgMu: new(sync.RWMutex),
+		lg:   lg,
+		Cfg: config.ServerConfig{
+			Logger:               lg,
+			DataDir:              testdir,
+			BackendBatchInterval: time.Hour,
+			ServerFeatureGate:    features.NewDefaultServerFeatureGate("test", lg),
+		},
+		r:            *newRaftNode(raftNodeConfig{lg: lg, Node: newNodeNop(), transport: newNopTransporter()}),
+		snapshotter:  snap.New(lg, snapdir),
+		cluster:      cl,
+		consistIndex: ci,
+		be:           oldbe,
+		beHooks:      oldHooks,
+		kv:           mvcc.New(lg, oldbe, &lease.FakeLessor{}, mvcc.StoreConfig{}),
+	}
+	defer func() {
+		require.NoError(t, s.kv.Close())
+		betesting.Close(t, s.be)
+	}()
+
+	persistedConfState := func(be backend.Backend) *raftpb.ConfState {
+		rtx := be.ReadTx()
+		rtx.RLock()
+		defer rtx.RUnlock()
+		return schema.UnsafeConfStateFromBackend(lg, rtx)
+	}
+
+	// A conf change was applied, but isn't committed to the old backend yet.
+	s.beHooks.SetConfState(&raftpb.ConfState{Voters: []uint64{1, 2}})
+
+	// An open read transaction keeps the old backend from closing.
+	oldRtx := oldbe.ReadTx()
+	oldRtx.RLock()
+	unlockOldRtx := sync.OnceFunc(oldRtx.RUnlock)
+	defer unlockOldRtx()
+
+	notifyc := make(chan struct{})
+	close(notifyc)
+	s.applySnapshot(&etcdProgress{}, &toApply{
+		notifyc: notifyc,
+		snapshot: &raftpb.Snapshot{Metadata: &raftpb.SnapshotMetadata{
+			Index:     new(snapIndex),
+			Term:      new(snapTerm),
+			ConfState: snapConfState,
+		}},
+	})
+	s.be.ForceCommit()
+	assert.Equal(t, snapConfState.Voters, persistedConfState(s.be).Voters)
+
+	// The old backend finishes closing after the next conf change was applied,
+	// but before that is committed to the new backend.
+	s.beHooks.SetConfState(&raftpb.ConfState{Voters: []uint64{1, 2, 3, 4}})
+	unlockOldRtx()
+	<-oldbe.closedc
+	s.be.ForceCommit()
+	assert.Equal(t, []uint64{1, 2, 3, 4}, persistedConfState(s.be).Voters)
 }
 
 // TestConcurrentApplyAndSnapshotV3 will send out snapshots concurrently with
