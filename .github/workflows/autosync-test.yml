@@ -1,6 +1,7 @@
 name: autosync-test
 on:
-  workflow_dispatch:
+  push:
+    branches: [fix-negative-autosync-interval]
 jobs:
   test:
     runs-on: ubuntu-latest
