@@ -15,12 +15,14 @@
 package integration
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	lockpb "go.etcd.io/etcd/server/v3/etcdserver/api/v3lock/v3lockpb"
 	"go.etcd.io/etcd/tests/v3/framework/integration"
 )
@@ -66,5 +68,62 @@ func TestV3LockLockWaiter(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 		t.Fatalf("waiter did not lock after unlock")
 	case <-lockc:
+	}
+}
+
+// TestV3LockWaitersOfDifferentUsers tests that a client can wait for a lock
+// while a client of another user waits for a different lock.
+func TestV3LockWaitersOfDifferentUsers(t *testing.T) {
+	integration.BeforeTest(t)
+	clus := integration.NewCluster(t, &integration.ClusterConfig{Size: 1})
+	defer clus.Terminate(t)
+
+	authc := integration.ToGRPC(clus.Client(0)).Auth
+	authSetupUsers(t, authc, []user{
+		{name: "user1", password: "123", role: "role1", key: "lock1/", end: "lock10"},
+		{name: "user2", password: "123", role: "role2", key: "lock2/", end: "lock20"},
+	})
+	authSetupRoot(t, authc)
+
+	type result struct {
+		name string
+		err  error
+	}
+	resc := make(chan result, 2)
+	unlocks := make([]func(), 0, 2)
+	for _, l := range []struct{ user, name string }{{"user1", "lock1"}, {"user2", "lock2"}} {
+		cli, err := integration.NewClient(t, clientv3.Config{Endpoints: clus.Client(0).Endpoints(), Username: l.user, Password: "123"})
+		require.NoError(t, err)
+		defer cli.Close()
+		lease1, err := cli.Grant(t.Context(), 60)
+		require.NoError(t, err)
+		lease2, err := cli.Grant(t.Context(), 60)
+		require.NoError(t, err)
+
+		lc := integration.ToGRPC(cli).Lock
+		owner, err := lc.Lock(t.Context(), &lockpb.LockRequest{Name: []byte(l.name), Lease: int64(lease1.ID)})
+		require.NoError(t, err)
+		unlocks = append(unlocks, func() {
+			_, uerr := lc.Unlock(t.Context(), &lockpb.UnlockRequest{Key: owner.Key})
+			require.NoError(t, uerr)
+		})
+		go func() {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			_, lerr := lc.Lock(ctx, &lockpb.LockRequest{Name: []byte(l.name), Lease: int64(lease2.ID)})
+			resc <- result{l.name, lerr}
+		}()
+		select {
+		case r := <-resc:
+			t.Fatalf("%s: waiter returned before unlock: %v", r.name, r.err)
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	for _, unlock := range unlocks {
+		unlock()
+	}
+	for range unlocks {
+		r := <-resc
+		require.NoErrorf(t, r.err, "waiter of %s", r.name)
 	}
 }

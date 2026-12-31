@@ -18,6 +18,11 @@ import (
 	"context"
 	"time"
 
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
+
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/etcdserver"
 	"go.etcd.io/etcd/server/v3/etcdserver/api/v3rpc"
@@ -59,9 +64,39 @@ type blankContext struct{ context.Context }
 func (*blankContext) String() string { return "(blankCtx)" }
 
 // watchWrapper wraps clientv3 watch calls to blank out the context
-// to avoid races on trace data.
+// to avoid races on trace data, and to keep callers with different
+// credentials on different watch streams.
 type watchWrapper struct{ clientv3.Watcher }
 
 func (ww *watchWrapper) Watch(ctx context.Context, key string, opts ...clientv3.OpOption) clientv3.WatchChan {
-	return ww.Watcher.Watch(&blankContext{ctx}, key, opts...)
+	return ww.Watcher.Watch(&blankContext{withCallerCredentials(ctx)}, key, opts...)
+}
+
+// withCallerCredentials copies the credentials of an incoming request to the
+// outgoing metadata. The watcher shares a stream between all watches with equal
+// outgoing metadata, and the server authorizes them with the context of the
+// watch that created the stream.
+func withCallerCredentials(ctx context.Context) context.Context {
+	var kv []string
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		for _, k := range []string{rpctypes.TokenFieldNameGRPC, rpctypes.TokenFieldNameSwagger, "grpcgateway-accept"} {
+			for _, v := range md.Get(k) {
+				kv = append(kv, k, v)
+			}
+		}
+	}
+	if p, ok := peer.FromContext(ctx); ok {
+		if tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo); ok {
+			for _, chain := range tlsInfo.State.VerifiedChains {
+				if len(chain) > 0 {
+					kv = append(kv, "common-name", chain[0].Subject.CommonName)
+					break
+				}
+			}
+		}
+	}
+	if len(kv) == 0 {
+		return ctx
+	}
+	return metadata.AppendToOutgoingContext(ctx, kv...)
 }
