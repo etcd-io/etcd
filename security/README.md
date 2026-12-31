@@ -4,7 +4,7 @@ Join the [etcd-dev](https://groups.google.com/g/etcd-dev) group for emails about
 
 ## Report a Vulnerability
 
-We’re extremely grateful for security researchers and users that report vulnerabilities to the etcd Open Source Community. All reports are thoroughly investigated by a dedicated committee of community volunteers called [Product Security Committee](security-release-process.md#product-security-committee).
+We’re extremely grateful for security researchers and users that report vulnerabilities to the etcd Open Source Community. All reports are thoroughly investigated by a dedicated committee of community volunteers called [Product Security Committee](security-release-process.md#product-security-committee-psc).
 
 To make a report, please fill out the [Security Vulnerability Reporting Form](https://github.com/etcd-io/etcd/security/advisories/new) on GitHub.
 
