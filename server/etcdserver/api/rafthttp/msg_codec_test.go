@@ -16,9 +16,13 @@ package rafthttp
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"go.etcd.io/raft/v3/raftpb"
@@ -95,4 +99,61 @@ func TestMessage(t *testing.T) {
 			}
 		}
 	}
+}
+
+// shortBody is a request body that declares a message length and then ends.
+// It fails the read when the decoder asks for a buffer larger than maxBuffer,
+// which is what allocating the declared length up front looks like.
+type shortBody struct {
+	head      []byte
+	maxBuffer int
+}
+
+func (b *shortBody) Read(p []byte) (int, error) {
+	if len(p) > b.maxBuffer {
+		return 0, fmt.Errorf("read buffer of %d bytes, want at most %d", len(p), b.maxBuffer)
+	}
+	if len(b.head) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, b.head)
+	b.head = b.head[n:]
+	return n, nil
+}
+
+func TestDecodeLimitReadsWithoutAllocatingDeclaredLength(t *testing.T) {
+	const declared = 8 * 1024 * 1024
+	var head bytes.Buffer
+	require.NoError(t, binary.Write(&head, binary.BigEndian, uint64(declared)))
+	head.Write(make([]byte, 10))
+
+	dec := &messageDecoder{r: &shortBody{head: head.Bytes(), maxBuffer: 64 * 1024}}
+	_, err := dec.decodeLimit(2 * declared)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+func TestDecodeLimitRejectsLengthAboveLimit(t *testing.T) {
+	var head bytes.Buffer
+	require.NoError(t, binary.Write(&head, binary.BigEndian, uint64(1024)))
+
+	dec := &messageDecoder{r: &head}
+	_, err := dec.decodeLimit(512)
+	require.ErrorIs(t, err, ErrExceedSizeLimit)
+}
+
+func TestDecodeLimitLargeMessage(t *testing.T) {
+	m := &raftpb.Message{
+		Type: raftpb.MsgSnap.Enum(),
+		From: new(uint64(1)),
+		To:   new(uint64(2)),
+		Snapshot: &raftpb.Snapshot{
+			Data: bytes.Repeat([]byte("a"), 2*1024*1024+1),
+		},
+	}
+	var b bytes.Buffer
+	require.NoError(t, (&messageEncoder{w: &b}).encode(m))
+
+	got, err := (&messageDecoder{r: &b}).decodeLimit(readBytesLimit)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(m, got))
 }

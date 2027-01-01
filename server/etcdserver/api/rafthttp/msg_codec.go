@@ -15,6 +15,7 @@
 package rafthttp
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -62,9 +63,30 @@ func (dec *messageDecoder) decodeLimit(numBytes uint64) (*raftpb.Message, error)
 	if l > numBytes {
 		return nil, ErrExceedSizeLimit
 	}
-	buf := make([]byte, int(l))
-	if _, err := io.ReadFull(dec.r, buf); err != nil {
+	buf, err := readMessageBytes(dec.r, l)
+	if err != nil {
 		return nil, err
 	}
 	return &m, proto.Unmarshal(buf, &m)
+}
+
+// presizeLimitByte is the largest declared length that is allocated before the
+// bytes arrive. Longer messages grow with the data, so a short body that
+// declares a large length cannot make the decoder allocate it.
+const presizeLimitByte = 1 * 1024 * 1024
+
+// readMessageBytes reads exactly n bytes from r, using memory that follows the
+// bytes that arrive rather than the length the sender declared.
+func readMessageBytes(r io.Reader, n uint64) ([]byte, error) {
+	var buf bytes.Buffer
+	if n <= presizeLimitByte {
+		buf.Grow(int(n))
+	}
+	if _, err := io.CopyN(&buf, r, int64(n)); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
