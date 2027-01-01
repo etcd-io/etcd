@@ -24,9 +24,11 @@ import (
 	"sort"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Masterminds/semver/v3"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
 
@@ -303,6 +305,53 @@ func TestLessorRenewWithCheckpointer(t *testing.T) {
 	if l.Remaining() < 9*time.Second {
 		t.Errorf("failed to renew the lease")
 	}
+}
+
+func TestLessorConcurrentRenewAcrossExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, be := NewTestBackend(t)
+		defer be.Close()
+		le := newLessor(zap.NewNop(), be, clusterLatest(), LessorConfig{MinLeaseTTL: 1})
+		defer le.Stop()
+		le.Promote(0)
+
+		l, err := le.Grant(1, 1)
+		require.NoError(t, err)
+		require.NoError(t, le.Checkpoint(l.ID, 1))
+		checkpointCalls := make(chan struct{}, 2)
+		release := make(chan struct{})
+		le.SetCheckpointer(func(context.Context, *pb.LeaseCheckpointRequest) error {
+			checkpointCalls <- struct{}{}
+			<-release
+			return le.Checkpoint(l.ID, 0)
+		})
+
+		results := make(chan error, 2)
+		renew := func() {
+			_, err := le.Renew(l.ID)
+			results <- err
+		}
+
+		// Hold the first renewal in the checkpointer until the second sees expiry.
+		go renew()
+		synctest.Wait()
+		time.Sleep(time.Second)
+		// The lease has expired, but the first checkpoint hasn't cleared remainingTTL.
+		go renew()
+		synctest.Wait()
+		close(release)
+		synctest.Wait()
+
+		require.Len(t, checkpointCalls, 1, "only the first renewal should propose a checkpoint")
+		// Neither renewal may revive the lease or return before revocation.
+		require.True(t, l.expired())
+		require.Empty(t, results)
+		require.NoError(t, le.Revoke(l.ID))
+		synctest.Wait()
+		require.Len(t, results, 2)
+		require.ErrorIs(t, <-results, ErrLeaseNotFound)
+		require.ErrorIs(t, <-results, ErrLeaseNotFound)
+	})
 }
 
 // TestLessorRenewExtendPileup ensures Lessor extends leases on promotion if too many

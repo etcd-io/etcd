@@ -408,25 +408,13 @@ func (le *lessor) Renew(id LeaseID) (int64, error) {
 		le.mu.RUnlock()
 		return -1, ErrLeaseNotFound
 	}
-	// Clear remaining TTL when we renew if it is set
 	clearRemainingTTL := le.cp != nil && l.remainingTTL > 0
-
-	le.mu.RUnlock()
-	if l.expired() {
-		select {
-		// A expired lease might be pending for revoking or going through
-		// quorum to be revoked. To be accurate, renew request must wait for the
-		// deletion to complete.
-		case <-l.revokec:
-			return -1, ErrLeaseNotFound
-		// The expired lease might fail to be revoked if the primary changes.
-		// The caller will retry on ErrNotPrimary.
-		case <-demotec:
-			return -1, ErrNotPrimary
-		case <-le.stopC:
-			return -1, ErrNotPrimary
-		}
+	// Avoid proposing a checkpoint for an already expired lease.
+	if clearRemainingTTL && l.expired() {
+		le.mu.RUnlock()
+		return -1, le.waitForRevoke(l, demotec)
 	}
+	le.mu.RUnlock()
 
 	// gofail: var beforeCheckpointInLeaseRenew struct{}
 
@@ -446,6 +434,12 @@ func (le *lessor) Renew(id LeaseID) (int64, error) {
 		le.mu.Unlock()
 		return -1, ErrLeaseNotFound
 	}
+	// Check expiry under the same lock as refresh. Another renewal may
+	// already be waiting for revocation if the lease expired while unlocked.
+	if l.expired() {
+		le.mu.Unlock()
+		return -1, le.waitForRevoke(l, demotec)
+	}
 	l.refresh(0)
 	item := &LeaseWithTime{id: l.ID, time: l.expiry}
 	le.leaseExpiredNotifier.RegisterOrUpdate(item)
@@ -453,6 +447,19 @@ func (le *lessor) Renew(id LeaseID) (int64, error) {
 
 	leaseRenewed.Inc()
 	return l.ttl, nil
+}
+
+// An expired lease may still be going through quorum for revocation.
+// Wait for deletion without holding le.mu, or let the caller retry on demotion.
+func (le *lessor) waitForRevoke(l *Lease, demotec <-chan struct{}) error {
+	select {
+	case <-l.revokec:
+		return ErrLeaseNotFound
+	case <-demotec:
+		return ErrNotPrimary
+	case <-le.stopC:
+		return ErrNotPrimary
+	}
 }
 
 func (le *lessor) Lookup(id LeaseID) *Lease {
