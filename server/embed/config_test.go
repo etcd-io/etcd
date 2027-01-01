@@ -45,6 +45,18 @@ func notFoundErr(service, domain string) error {
 	return &net.DNSError{Err: "no such host", Name: name, Server: "10.0.0.53:53", IsTimeout: false, IsTemporary: false, IsNotFound: true}
 }
 
+func TestCompactionBatchLimitValidate(t *testing.T) {
+	cfg := NewConfig()
+	cfg.CompactionBatchLimit = -1
+	require.ErrorContains(t, cfg.Validate(), "compaction-batch-limit")
+}
+
+func TestCompactionSleepIntervalValidate(t *testing.T) {
+	cfg := NewConfig()
+	cfg.CompactionSleepInterval = -time.Second
+	require.ErrorContains(t, cfg.Validate(), "compaction-sleep-interval")
+}
+
 func TestConfigFileOtherFields(t *testing.T) {
 	ctls := securityConfig{TrustedCAFile: "cca", CertFile: "ccert", KeyFile: "ckey"}
 	// Note AllowedCN and AllowedHostname are mutually exclusive, this test is just to verify the fields can be correctly marshalled & unmarshalled.

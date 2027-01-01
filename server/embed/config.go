@@ -1020,6 +1020,12 @@ func (cfg *Config) Validate() error {
 		return fmt.Errorf("enabling feature gate LeaseCheckpointPersist requires enabling feature gate LeaseCheckpoint")
 	}
 
+	if cfg.CompactionBatchLimit < 0 {
+		return fmt.Errorf("--compaction-batch-limit must be >=0 (set to %v)", cfg.CompactionBatchLimit)
+	}
+	if cfg.CompactionSleepInterval < 0 {
+		return fmt.Errorf("--compaction-sleep-interval must be >=0 (set to %v)", cfg.CompactionSleepInterval)
+	}
 	if cfg.CompactHashCheckTime <= 0 {
 		return fmt.Errorf("--compact-hash-check-time must be >0 (set to %v)", cfg.CompactHashCheckTime)
 	}
