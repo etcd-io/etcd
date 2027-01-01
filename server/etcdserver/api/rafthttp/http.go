@@ -44,15 +44,17 @@ const (
 	// for not causing a read timeout.
 	connReadLimitByte = 64 * 1024
 
-	// snapshotLimitByte limits the size of the raft snapshot *message*
-	// (metadata plus the small membership blob embedded in
-	// raftpb.Snapshot.Data). It does NOT bound the actual database
-	// snapshot, which is streamed separately as the rest of the request
-	// body (see snapshotHandler.ServeHTTP and SaveDBFrom) and can be
-	// arbitrarily large. 64MB leaves generous headroom over realistic
-	// envelope sizes while avoiding a huge allocation from a corrupt or
-	// malicious length prefix.
-	snapshotLimitByte = 64 * 1024 * 1024
+	// snapshotLimitByte limits the size of the raft snapshot *message*.
+	// It does NOT bound the actual database snapshot, which is streamed
+	// separately as the rest of the request body (see
+	// snapshotHandler.ServeHTTP and SaveDBFrom) and can be arbitrarily
+	// large. A 3.5 sender embeds its whole v2store in
+	// raftpb.Snapshot.Data, so the message is far larger than the
+	// membership blob a 3.6 sender puts there. The decoder grows its
+	// buffer with the bytes that arrive, so this caps how much a peer can
+	// make the receiver buffer per message instead of bounding an
+	// allocation driven by the declared length.
+	snapshotLimitByte = 512 * 1024 * 1024
 )
 
 var (
