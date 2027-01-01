@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strings"
 	"time"
 
@@ -109,6 +110,15 @@ func EnsureTrace(ctx context.Context, lg *zap.Logger, operation string, fields .
 		ctx = context.WithValue(ctx, TraceKey{}, trace)
 	}
 	return ctx, trace
+}
+
+// ReserveSteps grows the trace's step slice to hold at least n more steps.
+// It lets callers reserve capacity up front for transactions that add many
+// steps, instead of letting repeated append calls copy the slice.
+func (t *Trace) ReserveSteps(n int) {
+	if n > 0 {
+		t.steps = slices.Grow(t.steps, n)
+	}
 }
 
 func (t *Trace) GetStartTime() time.Time {

@@ -29,6 +29,12 @@ import (
 	"go.etcd.io/etcd/server/v3/storage/mvcc"
 )
 
+// traceStepsPerRequest estimates how many steps executing one Range or Put
+// request adds to the transaction trace, including its subtrace markers.
+// Batched transactions reserve this much up front so the step slice does not
+// repeatedly grow and copy while the transaction is applied.
+const traceStepsPerRequest = 6
+
 func Txn(ctx context.Context, lg *zap.Logger, rt *pb.TxnRequest, txnModeWriteWithSharedBuffer bool, kv mvcc.KV, lessor lease.Lessor, skipRangeExecution bool) (txnResp *pb.TxnResponse, trace *traceutil.Trace, err error) {
 	ctx, trace = traceutil.EnsureTrace(ctx, lg, "transaction")
 	isWrite := !IsTxnReadonly(rt)
@@ -51,11 +57,12 @@ func Txn(ctx context.Context, lg *zap.Logger, rt *pb.TxnRequest, txnModeWriteWit
 	if isWrite {
 		trace.AddField(traceutil.Field{Key: "read_only", Value: false})
 	}
-	_, err = checkTxn(trace, txnRead, rt, lessor, txnPath)
+	_, reservedSteps, err := checkTxn(trace, txnRead, rt, lessor, txnPath)
 	if err != nil {
 		txnRead.End()
 		return nil, nil, err
 	}
+	trace.ReserveSteps(reservedSteps + 1)
 	trace.Step("check requests")
 	// When executing mutable txnWrite ops, etcd must hold the txnWrite lock so
 	// readers do not see any intermediate results. Since writes are
@@ -198,33 +205,37 @@ func executeTxn(ctx context.Context, lg *zap.Logger, txnWrite mvcc.TxnWrite, rt 
 	return txns, nil
 }
 
-func checkTxn(trace *traceutil.Trace, rv mvcc.ReadView, rt *pb.TxnRequest, lessor lease.Lessor, txnPath []bool) (int, error) {
+func checkTxn(trace *traceutil.Trace, rv mvcc.ReadView, rt *pb.TxnRequest, lessor lease.Lessor, txnPath []bool) (int, int, error) {
 	txnCount := 0
+	stepCount := 0
 	reqs := rt.Success
 	if !txnPath[0] {
 		reqs = rt.Failure
 	}
 	for _, req := range reqs {
 		var err error
-		var txns int
+		var txns, steps int
 		switch tv := req.Request.(type) {
 		case *pb.RequestOp_RequestRange:
 			err = checkRange(rv, tv.RequestRange)
+			stepCount += traceStepsPerRequest
 		case *pb.RequestOp_RequestPut:
 			err = checkPut(trace, rv, lessor, tv.RequestPut)
+			stepCount += traceStepsPerRequest
 		case *pb.RequestOp_RequestDeleteRange:
 		case *pb.RequestOp_RequestTxn:
-			txns, err = checkTxn(trace, rv, tv.RequestTxn, lessor, txnPath[1:])
+			txns, steps, err = checkTxn(trace, rv, tv.RequestTxn, lessor, txnPath[1:])
 			txnCount += txns + 1
+			stepCount += steps
 			txnPath = txnPath[txns+1:]
 		default:
 			// empty union
 		}
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 	}
-	return txnCount, nil
+	return txnCount, stepCount, nil
 }
 
 func compareInt64(a, b int64) int {
