@@ -953,3 +953,14 @@ func TestFastLeaseKeepAliveValidate(t *testing.T) {
 		})
 	}
 }
+
+func TestCorruptCheckTimeValidate(t *testing.T) {
+	cfg := NewConfig()
+	cfg.CorruptCheckTime = -time.Second
+	require.ErrorContains(t, cfg.Validate(), "corrupt-check-time")
+
+	cfg.CorruptCheckTime = 0
+	require.NoError(t, cfg.Validate())
+}
+
+
