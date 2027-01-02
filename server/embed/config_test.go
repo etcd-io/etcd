@@ -953,3 +953,50 @@ func TestFastLeaseKeepAliveValidate(t *testing.T) {
 		})
 	}
 }
+
+func TestWarningDurationValidate(t *testing.T) {
+	tests := []struct {
+		name                 string
+		warningApplyDuration time.Duration
+		warningUnaryDuration time.Duration
+		wantErr              string
+	}{
+		{
+			name:                 "negative apply duration",
+			warningApplyDuration: -time.Nanosecond,
+			warningUnaryDuration: DefaultWarningUnaryRequestDuration,
+			wantErr:              "--warning-apply-duration must be >=0",
+		},
+		{
+			name:                 "negative unary request duration",
+			warningApplyDuration: DefaultWarningApplyDuration,
+			warningUnaryDuration: -time.Nanosecond,
+			wantErr:              "--warning-unary-request-duration must be >=0",
+		},
+		{
+			name:                 "zero durations",
+			warningApplyDuration: 0,
+			warningUnaryDuration: 0,
+		},
+		{
+			name:                 "positive durations",
+			warningApplyDuration: time.Millisecond,
+			warningUnaryDuration: time.Millisecond,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := *NewConfig()
+			cfg.WarningApplyDuration = tt.warningApplyDuration
+			cfg.WarningUnaryRequestDuration = tt.warningUnaryDuration
+
+			err := cfg.Validate()
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}

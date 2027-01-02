@@ -937,6 +937,12 @@ func (cfg *Config) Validate() error {
 	if err := checkBindURLs(cfg.ListenClientHttpUrls); err != nil {
 		return err
 	}
+	if cfg.WarningApplyDuration < 0 {
+		return errors.New("--warning-apply-duration must be >=0")
+	}
+	if cfg.WarningUnaryRequestDuration < 0 {
+		return errors.New("--warning-unary-request-duration must be >=0")
+	}
 	if len(cfg.ListenClientHttpUrls) == 0 {
 		cfg.logger.Warn("Running http and grpc server on single port. This is not recommended for production.")
 	}
